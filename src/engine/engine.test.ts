@@ -3,11 +3,13 @@ import assert from 'node:assert/strict';
 import { MATERIAL_PRESETS, runHandbookBenchmarks } from './benchmarks';
 import {
   applyAssumedRange,
+  buildFreshServiceConditions,
   convertToCanonicalUnit,
   generateMarkdownReport,
   mergeSuggestedServiceConditions,
   normalizeExtractedProperties,
   verifySourceSentence,
+  verifyValueInSentence,
 } from './extractor';
 import {
   evaluateModeLimitNumeric,
@@ -26,10 +28,11 @@ import {
 } from './fileUpload';
 import { formatSignedPercent, runAllSimulations, runCoupledPairAnalysis, runModeSimulation } from './simulator';
 import { selectTestsForMaterialAndUse } from './testSelector';
+import { INITIAL_STATE, workspaceReducer } from '../hooks/useAnalysisWorkspace';
 
-test('all 10 handbook benchmarks for 316L, Tungsten, and Ti-6Al-4V pass within tolerance', () => {
+test('all 12 handbook benchmarks (316L, Tungsten, Ti-6Al-4V, and MicroCell-PU45 Foam) pass within tolerance', () => {
   const results = runHandbookBenchmarks();
-  assert.equal(results.length, 10);
+  assert.equal(results.length, 12);
   for (const r of results) {
     assert.equal(
       r.withinTolerance,
@@ -44,6 +47,238 @@ test('all 10 handbook benchmarks for 316L, Tungsten, and Ti-6Al-4V pass within t
   }
 });
 
+test('Fix 1: uploading a new file resets Valkyrie-X service conditions, properties, class, and suggestions', () => {
+  // Initial preset is Valkyrie-X (1720 K, oxidizingAtmosphere: true)
+  assert.equal(INITIAL_STATE.service.operatingTempK, 1720);
+  assert.equal(INITIAL_STATE.service.oxidizingAtmosphere, true);
+  assert.equal(INITIAL_STATE.materialClass, 'ceramic_composite');
+
+  const afterUpload = workspaceReducer(INITIAL_STATE, {
+    type: 'SET_UPLOADED_FILE',
+    file: {
+      name: 'foam-datasheet.pdf',
+      mimeType: 'application/pdf',
+      sizeBytes: 12000,
+      kind: 'document',
+      dataBase64: 'JVBERi0xLjQ=',
+    },
+    extractedText: '',
+  });
+
+  // Service conditions must reset to neutral ambient — no 1720 K or oxidizingAtmosphere leak
+  assert.equal(afterUpload.service.operatingTempK, 295);
+  assert.equal(afterUpload.service.oxidizingAtmosphere, false);
+  assert.equal(afterUpload.service.appliedStressMPa, 0);
+  assert.equal(afterUpload.service.deltaTempK, 0);
+  assert.equal(afterUpload.activePresetId, null);
+  assert.equal(afterUpload.materialClass, 'unsupported');
+  assert.equal(afterUpload.aiSuggestions.length, 0);
+  assert.equal(
+    Object.values(afterUpload.properties).every((p) => p.status === 'missing'),
+    true,
+  );
+
+  // Applying an extraction result that only specifies impact energy must NOT inherit Valkyrie-X conditions
+  const freshService = buildFreshServiceConditions('impact_protection', { impactEnergyJ: 45 });
+  assert.equal(freshService.operatingTempK, 295);
+  assert.equal(freshService.oxidizingAtmosphere, false);
+  assert.equal(freshService.impactEnergyJ, 45);
+
+  const afterExtract = workspaceReducer(INITIAL_STATE, {
+    type: 'APPLY_EXTRACTION_RESULT',
+    materialName: 'Uploaded Foam',
+    materialClass: 'polymer_foam',
+    useCase: 'impact_protection',
+    properties: normalizeExtractedProperties(
+      [
+        {
+          key: 'youngs_modulus',
+          value: 4.78,
+          unit: 'MPa',
+          sourceSentence: 'Flexural modulus measured at 4.78 MPa per ASTM D790.',
+        },
+      ],
+      'Flexural modulus measured at 4.78 MPa per ASTM D790.',
+    ),
+    suggestedModes: [],
+    suggestedServiceConditions: { impactEnergyJ: 45 },
+  });
+  assert.equal(afterExtract.service.operatingTempK, 295);
+  assert.equal(afterExtract.service.oxidizingAtmosphere, false);
+  assert.equal(afterExtract.service.impactEnergyJ, 45);
+  assert.equal(afterExtract.service.appliedStressMPa, 0);
+});
+
+test('Fix 2: source verification rejects numeric mismatches (1100 MPa vs 11 MPa) and marks binary PDF extractions unverified', () => {
+  // Numeric mismatch: 1100 MPa extracted against sentence saying 11 MPa must fail verification
+  const sentence11 = 'Compressive stress at 50% strain is 11 MPa.';
+  assert.equal(verifyValueInSentence('yield_strength', 1100, 'MPa', sentence11), false);
+  assert.equal(verifyValueInSentence('yield_strength', 11, 'MPa', sentence11), true);
+
+  const mismatchNorm = normalizeExtractedProperties(
+    [
+      {
+        key: 'yield_strength',
+        value: 1100,
+        unit: 'MPa',
+        sourceSentence: sentence11,
+      },
+    ],
+    sentence11,
+  );
+  assert.equal(mismatchNorm.yield_strength.status, 'extracted');
+  assert.equal(mismatchNorm.yield_strength.sourceVerified, false);
+  assert.equal(mismatchNorm.yield_strength.verificationStatus, 'mismatch');
+  assert.ok(mismatchNorm.yield_strength.verificationNote?.includes('was not found in the quoted source sentence'));
+
+  // Exact text match with unit conversion (4.78 MPa -> 0.00478 GPa) verifies cleanly
+  const sentenceFoam = 'Flexural modulus is 4.78 MPa at 23 °C.';
+  const validNorm = normalizeExtractedProperties(
+    [
+      {
+        key: 'youngs_modulus',
+        value: 4.78,
+        unit: 'MPa',
+        sourceSentence: sentenceFoam,
+      },
+    ],
+    sentenceFoam,
+  );
+  assert.equal(validNorm.youngs_modulus.status, 'extracted');
+  assert.equal(validNorm.youngs_modulus.sourceVerified, true);
+  assert.equal(validNorm.youngs_modulus.verificationStatus, 'verified');
+
+  // Binary PDF/image extraction can NEVER be marked verified — always "unverified" (or "mismatch")
+  const pdfNorm = normalizeExtractedProperties(
+    [
+      {
+        key: 'dielectric_strength',
+        value: 20,
+        min: 17,
+        max: 23,
+        unit: 'kV/mm',
+        sourceSentence: 'Table 2: Breakdown strength 20 kV/mm at 1 mm thickness.',
+      },
+      {
+        key: 'yield_strength',
+        value: 1100,
+        unit: 'MPa',
+        sourceSentence: 'Measured tensile yield strength is 11 MPa.',
+      },
+    ],
+    '',
+    { sourceFileName: 'datasheet.pdf', isBinaryAttachment: true },
+  );
+  assert.equal(pdfNorm.dielectric_strength.status, 'extracted');
+  assert.equal(pdfNorm.dielectric_strength.sourceOrigin, 'file');
+  assert.equal(pdfNorm.dielectric_strength.sourceFileName, 'datasheet.pdf');
+  assert.equal(pdfNorm.dielectric_strength.sourceVerified, false);
+  assert.equal(pdfNorm.dielectric_strength.verificationStatus, 'unverified');
+
+  assert.equal(pdfNorm.yield_strength.sourceVerified, false);
+  assert.equal(pdfNorm.yield_strength.verificationStatus, 'mismatch');
+});
+
+test('Fix 3: low-modulus values (4.78 MPa) and extreme out-of-range finite values are never silently dropped', () => {
+  const text = 'Flexural modulus is 4.78 MPa; ultra-light experimental gel modulus is 0.0005 MPa.';
+  const norm = normalizeExtractedProperties(
+    [
+      {
+        key: 'youngs_modulus',
+        value: 4.78,
+        unit: 'MPa',
+        sourceSentence: 'Flexural modulus is 4.78 MPa',
+      },
+    ],
+    text,
+  );
+  assert.equal(norm.youngs_modulus.status, 'extracted');
+  assert.ok(Math.abs((norm.youngs_modulus.value ?? 0) - 0.00478) < 1e-8);
+  assert.equal(norm.youngs_modulus.rangeWarning, null);
+
+  // Even an extreme value below validBounds[0] (0.00001 GPa) is retained with a rangeWarning instead of dropped
+  const extremeNorm = normalizeExtractedProperties(
+    [
+      {
+        key: 'youngs_modulus',
+        value: 0.0005,
+        unit: 'MPa', // 0.0000005 GPa < 0.00001 GPa
+        sourceSentence: 'ultra-light experimental gel modulus is 0.0005 MPa.',
+      },
+    ],
+    text,
+  );
+  assert.equal(extremeNorm.youngs_modulus.status, 'extracted');
+  assert.ok(Math.abs((extremeNorm.youngs_modulus.value ?? 0) - 0.0000005) < 1e-12);
+  assert.ok(extremeNorm.youngs_modulus.rangeWarning !== null);
+});
+
+test('Fix 4: foam/elastomer impact modes, coupled envelopes, and explicit unsupported material handling', () => {
+  // 1. Unsupported material excludes all 15 modes and refuses to borrow assumed values
+  const unsupportedSel = selectTestsForMaterialAndUse('unsupported', 'general_mechanical');
+  assert.equal(unsupportedSel.length, 15);
+  assert.equal(unsupportedSel.every((d) => !d.included && !d.materialCompatible), true);
+
+  const foamPreset = MATERIAL_PRESETS.find((p) => p.id === 'microcell-pu45')!;
+  const beforeBorrow = {
+    ...foamPreset.properties,
+    yield_strength: {
+      ...foamPreset.properties.yield_strength,
+      status: 'missing' as const,
+      value: null,
+      min: null,
+      max: null,
+    },
+  };
+  const afterBorrow = applyAssumedRange(beforeBorrow, 'yield_strength', 'unsupported');
+  assert.equal(afterBorrow.yield_strength.status, 'missing');
+  assert.equal(afterBorrow.yield_strength.value, null);
+
+  // 2. Polymer foam x impact_protection selects impact_energy, impact_thermal_window, impact_repeat_hits
+  const foamScreen = runFailureScreening(foamPreset.properties, foamPreset.serviceConditions, {
+    materialClass: foamPreset.materialClass,
+    useCase: foamPreset.useCase,
+    aiSuggestions: foamPreset.aiSuggestions,
+  });
+  const impactEnergy = foamScreen.find((s) => s.modeId === 'impact_energy')!;
+  const impactThermal = foamScreen.find((s) => s.modeId === 'impact_thermal_window')!;
+  const impactRepeat = foamScreen.find((s) => s.modeId === 'impact_repeat_hits')!;
+  const oxidation = foamScreen.find((s) => s.modeId === 'oxidation_ablation')!;
+  const delamination = foamScreen.find((s) => s.modeId === 'interlaminar_delamination')!;
+
+  assert.equal(impactEnergy.evaluable, true);
+  assert.equal(impactThermal.evaluable, true);
+  assert.equal(impactRepeat.evaluable, true);
+  assert.equal(oxidation.status, 'excluded');
+  assert.equal(delamination.status, 'excluded');
+
+  // 3. Coupled impact envelopes run deterministically
+  const pairs = runCoupledPairAnalysis(foamPreset.properties, foamPreset.serviceConditions, foamScreen);
+  assert.ok(pairs.some((p) => p.id === 'impact_temp_energy' && p.evaluable));
+  assert.ok(pairs.some((p) => p.id === 'impact_repeat_energy' && p.evaluable));
+
+  // 4. Elastomer also supports impact protection modes
+  const elastomerSel = selectTestsForMaterialAndUse('elastomer', 'impact_protection');
+  const includedElastomer = new Set(elastomerSel.filter((d) => d.included).map((d) => d.modeId));
+  assert.equal(includedElastomer.has('impact_energy'), true);
+  assert.equal(includedElastomer.has('impact_thermal_window'), true);
+  assert.equal(includedElastomer.has('impact_repeat_hits'), true);
+  assert.equal(includedElastomer.has('dielectric_breakdown'), false);
+
+  // 5. Monte Carlo for impact_energy is deterministic with P05 < P50 < P95
+  const sim1 = runModeSimulation('impact_energy', foamPreset.properties, foamPreset.serviceConditions, {
+    sampleCount: 800,
+    seed: 777,
+  });
+  const sim2 = runModeSimulation('impact_energy', foamPreset.properties, foamPreset.serviceConditions, {
+    sampleCount: 800,
+    seed: 777,
+  });
+  assert.equal(sim1.evaluable, true);
+  assert.equal(sim1.medianFailure, sim2.medianFailure);
+  assert.ok(sim1.p05Failure < sim1.medianFailure && sim1.medianFailure < sim1.p95Failure);
+});
+
 test('Material x Use selector chooses genuinely different test batteries by material and application', () => {
   const dielectricSel = selectTestsForMaterialAndUse('dielectric_ceramic', 'high_voltage_electronics');
   const includedDielectric = new Set(dielectricSel.filter((d) => d.included).map((d) => d.modeId));
@@ -51,6 +286,7 @@ test('Material x Use selector chooses genuinely different test batteries by mate
   assert.equal(includedDielectric.has('thermal_expansion_mismatch'), true);
   assert.equal(includedDielectric.has('radiation_damage'), false);
   assert.equal(includedDielectric.has('creep'), false);
+  assert.equal(includedDielectric.has('impact_energy'), false);
 
   const tungstenFusionSel = selectTestsForMaterialAndUse('refractory_metal', 'nuclear_fusion');
   const includedFusion = new Set(tungstenFusionSel.filter((d) => d.included).map((d) => d.modeId));
@@ -161,15 +397,19 @@ test('seeded Monte Carlo test-to-failure is deterministic with ordered P05 <= P5
   assert.ok(sim1.sensitivities.length >= 3);
 });
 
-test('unit converter, source sentence verifier, file provenance, and Markdown report generator behave strictly', () => {
+test('unit converter, source sentence verifier, and Markdown report generator behave strictly', () => {
   assert.ok(Math.abs(convertToCanonicalUnit('melting_point', 1400, '°C') - 1673.15) < 0.01);
+  assert.ok(Math.abs(convertToCanonicalUnit('glass_transition_temp', -25, '°C') - 248.15) < 0.01);
   assert.ok(Math.abs(convertToCanonicalUnit('density', 8.0, 'g/cm³') - 8000) < 0.01);
   assert.ok(Math.abs(convertToCanonicalUnit('dielectric_strength', 195, 'kV/cm') - 19.5) < 0.01);
+  assert.ok(Math.abs(convertToCanonicalUnit('youngs_modulus', 4.78, 'MPa') - 0.00478) < 1e-8);
+  assert.ok(Math.abs(convertToCanonicalUnit('densification_strain', 74, '%') - 0.74) < 1e-6);
   assert.equal(formatSignedPercent(-0.01), '0.0%');
   assert.equal(formatSignedPercent(12.34), '+12.3%');
 
   const sampleText = 'Differential thermal analysis places the solidus melting point at 3420 K (±120 K).';
   assert.equal(verifySourceSentence(sampleText, 'solidus melting point at 3420 K'), true);
+  assert.equal(verifySourceSentence(sampleText, 'solidus melting point at 9999 K'), false);
   assert.equal(verifySourceSentence(sampleText, 'completely invented sentence not in document'), false);
 
   const normalized = normalizeExtractedProperties(
@@ -181,27 +421,8 @@ test('unit converter, source sentence verifier, file provenance, and Markdown re
   );
   assert.equal(normalized.melting_point.status, 'extracted');
   assert.equal(normalized.melting_point.sourceOrigin, 'text');
+  assert.equal(normalized.melting_point.verificationStatus, 'verified');
   assert.equal(normalized.yield_strength.status, 'missing');
-
-  // Binary PDF/image extraction tags provenance as file-backed when verbatim quote is present
-  const pdfNormalized = normalizeExtractedProperties(
-    [
-      {
-        key: 'dielectric_strength',
-        value: 20,
-        min: 17,
-        max: 23,
-        unit: 'kV/mm',
-        sourceSentence: 'Table 2: Breakdown strength 20 kV/mm at 1 mm thickness.',
-      },
-    ],
-    '',
-    { sourceFileName: 'aln-datasheet.pdf', isBinaryAttachment: true },
-  );
-  assert.equal(pdfNormalized.dielectric_strength.status, 'extracted');
-  assert.equal(pdfNormalized.dielectric_strength.sourceOrigin, 'file');
-  assert.equal(pdfNormalized.dielectric_strength.sourceFileName, 'aln-datasheet.pdf');
-  assert.equal(pdfNormalized.dielectric_strength.sourceVerified, true);
 
   const valk = MATERIAL_PRESETS[0];
   const mergedService = mergeSuggestedServiceConditions(valk.serviceConditions, {
@@ -275,7 +496,7 @@ test('file upload validation accepts PDF/images/text and rejects unsupported, sp
   assert.equal(stripDataUrlPrefix('data:application/pdf;base64,JVBERi0xLjQ='), 'JVBERi0xLjQ=');
 });
 
-test('fast-path evaluateModeLimitNumeric matches evaluateModePoint across all presets and all 12 modes', () => {
+test('fast-path evaluateModeLimitNumeric matches evaluateModePoint across all presets and all 15 modes', () => {
   for (const preset of MATERIAL_PRESETS) {
     const vals = extractNominalValues(preset.properties);
     for (const spec of FAILURE_MODE_LIBRARY) {

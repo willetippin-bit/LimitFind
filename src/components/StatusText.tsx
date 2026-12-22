@@ -1,4 +1,4 @@
-import { PropertyStatus, ScreeningStatus } from '../engine/types';
+import { PropertyStatus, ScreeningStatus, VerificationStatus } from '../engine/types';
 
 export function ScreeningStatusLabel({ status }: { status: ScreeningStatus }) {
   switch (status) {
@@ -44,20 +44,32 @@ export function ScreeningStatusLabel({ status }: { status: ScreeningStatus }) {
 export function PropertyStatusLabel({
   status,
   verified,
+  verificationStatus,
   sourceOrigin,
 }: {
   status: PropertyStatus;
   verified?: boolean;
+  verificationStatus?: VerificationStatus;
   sourceOrigin?: 'text' | 'file';
 }) {
   if (status === 'extracted') {
+    if (verificationStatus === 'mismatch') {
+      return (
+        <span className="font-mono text-xs font-semibold text-rose-700 whitespace-nowrap">
+          ✖ Unverified (mismatch)
+        </span>
+      );
+    }
+    if (verified && verificationStatus !== 'unverified') {
+      return (
+        <span className="font-mono text-xs font-medium text-blue-800 whitespace-nowrap">
+          ✓ Verified
+        </span>
+      );
+    }
     return (
-      <span className="font-mono text-xs font-medium text-blue-800 whitespace-nowrap">
-        {sourceOrigin === 'file'
-          ? '✓ From File'
-          : verified
-            ? '✓ Extracted'
-            : 'Extracted (unverified quote)'}
+      <span className="font-mono text-xs font-medium text-amber-700 whitespace-nowrap">
+        {sourceOrigin === 'file' ? '○ Unverified (PDF/image)' : '○ Unverified'}
       </span>
     );
   }

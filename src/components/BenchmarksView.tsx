@@ -20,11 +20,12 @@ export function BenchmarksView({ onLoadBenchmarkPreset }: BenchmarksViewProps) {
             Engine Verification &amp; Calibration Audit
           </p>
           <h1 className="text-2xl font-semibold text-slate-900 tracking-tight mt-1">
-            Handbook Benchmark Validation (316L Stainless Steel, Tungsten &amp; Ti-6Al-4V)
+            Handbook Benchmark Validation (316L, Tungsten, Ti-6Al-4V &amp; Impact Foam)
           </h1>
           <p className="text-sm text-slate-600 mt-1 max-w-3xl">
             Before trusting failure envelopes on speculative materials, every core physics equation in LimitState is
-            verified live against published ASM Metals Handbook, ASME BPVC Section II-D, ITER, and MMPDS-14 values.
+            verified live against published ASM Metals Handbook, ASME BPVC Section II-D, ITER, MMPDS-14, and Gibson–Ashby
+            cellular-foam values.
           </p>
         </div>
 
@@ -42,7 +43,7 @@ export function BenchmarksView({ onLoadBenchmarkPreset }: BenchmarksViewProps) {
       </div>
 
       {/* Quick Load Benchmark Cards */}
-      <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+      <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-4">
         {[
           {
             id: 'ss316l',
@@ -61,6 +62,12 @@ export function BenchmarksView({ onLoadBenchmarkPreset }: BenchmarksViewProps) {
             title: 'Ti-6Al-4V Grade 5',
             ref: 'MMPDS-14 · Roark Plate Stability',
             note: 'Verifies high thermal shock R (~592 K), thin-wall plate buckling (~423 MPa), and smooth axial 10⁶-cycle fatigue (~553 MPa).',
+          },
+          {
+            id: 'microcell-pu45',
+            title: 'MicroCell-PU45 (Impact Foam)',
+            ref: 'Gibson & Ashby Cellular Solids · ASTM D3574 / EN 1621',
+            note: 'Verifies 4.78 MPa modulus retention, plateau impact absorption (~50 J), cold T_g stiffening, and multi-strike degradation.',
           },
         ].map((card) => (
           <div key={card.id} className="bg-white border border-slate-200 p-4 flex flex-col justify-between gap-3">

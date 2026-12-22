@@ -4,6 +4,8 @@ import {
   CoupledPairResult,
   FailureModeId,
   FailureSimulationResult,
+  isSupportedMaterialClass,
+  MaterialClass,
   MaterialPropertyKey,
   PROPERTY_DEF_MAP,
   ScreeningResult,
@@ -18,6 +20,7 @@ import { ScreeningStatusLabel } from './StatusText';
 
 interface StageSimulateProps {
   materialName: string;
+  materialClass: MaterialClass;
   screening: ScreeningResult[];
   simulations: Record<FailureModeId, FailureSimulationResult>;
   coupledPairs: CoupledPairResult[];
@@ -29,6 +32,7 @@ interface StageSimulateProps {
 
 export function StageSimulate({
   materialName,
+  materialClass,
   screening,
   simulations,
   coupledPairs,
@@ -41,6 +45,7 @@ export function StageSimulate({
   const currentScreen =
     activeModes.find((s) => s.modeId === selectedModeId) ?? activeModes[0] ?? screening[0];
   const currentSim = simulations[currentScreen.modeId];
+  const isUnsupported = !isSupportedMaterialClass(materialClass);
 
   return (
     <div className="space-y-6">
@@ -68,6 +73,22 @@ export function StageSimulate({
           <ArrowRight className="w-3.5 h-3.5" aria-hidden="true" />
         </button>
       </div>
+
+      {isUnsupported || activeModes.length === 0 ? (
+        <div className="bg-amber-50 border border-amber-300 p-6 text-xs text-amber-950 space-y-2">
+          <h2 className="text-sm font-semibold text-amber-950">
+            {isUnsupported
+              ? 'Unsupported Material — Simulations Disabled'
+              : 'No Active Failure Modes Selected'}
+          </h2>
+          <p className="leading-relaxed max-w-3xl">
+            {isUnsupported
+              ? 'LimitState does not simulate unsupported material classes or borrow composite/metal parameters. Return to Stage 1 or Stage 2 to select a supported material family (such as Cellular / Impact Foam or Elastomer) if applicable.'
+              : 'Return to Stage 2 (Screen) to include at least one physically compatible failure mode in the test battery.'}
+          </p>
+        </div>
+      ) : (
+        <>
 
       {/* Mode Selector Strip (only active Material × Use modes) */}
       <div className="bg-white border border-slate-200 p-3">
@@ -216,6 +237,8 @@ export function StageSimulate({
           ))}
         </div>
       </div>
+        </>
+      )}
     </div>
   );
 }

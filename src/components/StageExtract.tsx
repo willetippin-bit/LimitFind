@@ -6,6 +6,7 @@ import { UploadedSourceFile } from '../engine/fileUpload';
 import { formatEngineeringValue } from '../engine/simulator';
 import {
   ApplicationUseCase,
+  isSupportedMaterialClass,
   MATERIAL_CLASS_LABELS,
   MaterialClass,
   MaterialPropertyKey,
@@ -86,8 +87,10 @@ export function StageExtract({
   const [editMin, setEditMin] = useState('');
   const [editMax, setEditMax] = useState('');
 
+  const isUnsupported = !isSupportedMaterialClass(materialClass);
+
   const activeBatteryKeys = useMemo(() => {
-    const keys = new Set<MaterialPropertyKey>(['density']);
+    const keys = new Set<MaterialPropertyKey>(isUnsupported ? [] : ['density']);
     for (const sc of screening) {
       if (sc.selection.included) {
         for (const k of FAILURE_MODE_MAP[sc.modeId].requiredInputs) keys.add(k);
@@ -95,27 +98,33 @@ export function StageExtract({
       }
     }
     return keys;
-  }, [screening]);
+  }, [screening, isUnsupported]);
 
   const visibleDefs = useMemo(() => {
     if (showAllProperties) return PROPERTY_DEFINITIONS;
-    return PROPERTY_DEFINITIONS.filter(
+    const filtered = PROPERTY_DEFINITIONS.filter(
       (d) => activeBatteryKeys.has(d.key) || properties[d.key].status !== 'missing',
     );
-  }, [showAllProperties, activeBatteryKeys, properties]);
+    if (isUnsupported) return filtered;
+    return filtered.length > 0 ? filtered : PROPERTY_DEFINITIONS.slice(0, 12);
+  }, [showAllProperties, activeBatteryKeys, properties, isUnsupported]);
 
   const stats = useMemo(() => {
     let extracted = 0;
+    let unverified = 0;
     let assumed = 0;
     let missing = 0;
     for (const def of PROPERTY_DEFINITIONS) {
-      if (!activeBatteryKeys.has(def.key)) continue;
-      const st = properties[def.key].status;
-      if (st === 'extracted') extracted++;
-      else if (st === 'assumed') assumed++;
-      else missing++;
+      const rec = properties[def.key];
+      if (rec.status === 'extracted') {
+        extracted++;
+        if (!rec.sourceVerified) unverified++;
+      } else if (activeBatteryKeys.has(def.key)) {
+        if (rec.status === 'assumed') assumed++;
+        else missing++;
+      }
     }
-    return { extracted, assumed, missing };
+    return { extracted, unverified, assumed, missing };
   }, [activeBatteryKeys, properties]);
 
   const startEdit = (key: MaterialPropertyKey) => {
@@ -159,14 +168,34 @@ export function StageExtract({
           </p>
         </div>
 
-        <div className="flex items-center gap-4 text-xs font-mono text-slate-600 shrink-0">
+        <div className="flex flex-wrap items-center gap-3 text-xs font-mono text-slate-600 shrink-0">
           <span className="text-blue-800 font-medium">{stats.extracted} Extracted</span>
+          {stats.unverified > 0 && (
+            <>
+              <span aria-hidden="true">·</span>
+              <span className="text-amber-700 font-medium">{stats.unverified} Unverified</span>
+            </>
+          )}
           <span aria-hidden="true">·</span>
           <span className="text-amber-700 font-medium">{stats.assumed} Assumed</span>
           <span aria-hidden="true">·</span>
           <span className="text-rose-700 font-medium">{stats.missing} Missing (for selected tests)</span>
         </div>
       </div>
+
+      {isUnsupported && (
+        <div
+          role="status"
+          className="p-4 bg-amber-50 border border-amber-300 text-xs text-amber-950 flex flex-col sm:flex-row sm:items-center justify-between gap-2"
+        >
+          <div>
+            <strong className="font-semibold">Unsupported Material Class:</strong> No calibrated failure physics or
+            assumed property ranges exist for an unclassified/unsupported material. LimitState will not borrow
+            composite or structural alloy assumptions. Run AI extraction on your uploaded report or choose a supported
+            material family below (including Elastomer or Cellular / Impact Foam).
+          </div>
+        </div>
+      )}
 
       {/* Preset Library Selector */}
       <div className="bg-white border border-slate-200 p-4">
@@ -178,7 +207,7 @@ export function StageExtract({
             Or upload a PDF/image/text datasheet below and run AI extraction
           </span>
         </div>
-        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-6 gap-2">
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2">
           {MATERIAL_PRESETS.map((preset) => {
             const active = activePresetId === preset.id;
             return (
@@ -342,7 +371,12 @@ export function StageExtract({
             </div>
           </div>
 
-          <ServiceConditionsPanel service={service} onUpdateService={onUpdateService} />
+          <ServiceConditionsPanel
+            service={service}
+            materialClass={materialClass}
+            useCase={useCase}
+            onUpdateService={onUpdateService}
+          />
         </div>
 
         {/* Right Extracted Property Ledger */}
@@ -351,7 +385,9 @@ export function StageExtract({
             <div>
               <h2 className="text-sm font-semibold text-slate-900">Extracted Property Ledger</h2>
               <p className="text-xs text-slate-500">
-                Showing {visibleDefs.length} properties needed by active {USE_CASE_LABELS[useCase]} tests
+                {isUnsupported
+                  ? `Showing ${visibleDefs.length} extracted / reference properties (unsupported material class — no assumed composite ranges)`
+                  : `Showing ${visibleDefs.length} properties needed by active ${USE_CASE_LABELS[useCase]} tests`}
               </p>
             </div>
 
@@ -385,6 +421,14 @@ export function StageExtract({
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100 text-xs">
+                {visibleDefs.length === 0 && (
+                  <tr>
+                    <td colSpan={5} className="py-8 px-4 text-center text-slate-500">
+                      No properties extracted yet. Click <span className="font-medium text-slate-700">Extract with AI</span>{' '}
+                      to pull measured values from your uploaded report, or select a supported material family.
+                    </td>
+                  </tr>
+                )}
                 {visibleDefs.map((def) => {
                   const rec = properties[def.key];
                   const isExpanded = expandedKey === def.key;
@@ -421,6 +465,7 @@ export function StageExtract({
                           <PropertyStatusLabel
                             status={rec.status}
                             verified={rec.sourceVerified}
+                            verificationStatus={rec.verificationStatus}
                             sourceOrigin={rec.sourceOrigin}
                           />
                         </td>
@@ -494,14 +539,20 @@ export function StageExtract({
                               </button>
                             </div>
                           ) : rec.status === 'missing' ? (
-                            <button
-                              type="button"
-                              onClick={() => onApplyAssumed(def.key)}
-                              className="px-2.5 py-1 text-[11px] font-medium border border-amber-300 bg-amber-50 text-amber-900 hover:bg-amber-100 whitespace-nowrap"
-                              aria-label={`Apply assumed range for ${def.label}`}
-                            >
-                              Apply Assumed Range
-                            </button>
+                            isSupportedMaterialClass(materialClass) ? (
+                              <button
+                                type="button"
+                                onClick={() => onApplyAssumed(def.key)}
+                                className="px-2.5 py-1 text-[11px] font-medium border border-amber-300 bg-amber-50 text-amber-900 hover:bg-amber-100 whitespace-nowrap"
+                                aria-label={`Apply assumed range for ${def.label}`}
+                              >
+                                Apply Assumed Range
+                              </button>
+                            ) : (
+                              <span className="text-[11px] font-mono text-slate-400">
+                                Unsupported class
+                              </span>
+                            )
                           ) : rec.status === 'assumed' ? (
                             <div className="inline-flex items-center gap-2">
                               <button
@@ -551,6 +602,16 @@ export function StageExtract({
                                   )}
                                 </div>
                               )}
+                              {rec.verificationNote && (
+                                <div className="font-mono text-[11px] text-amber-900 bg-amber-50 border border-amber-200 p-2">
+                                  Verification note: {rec.verificationNote}
+                                </div>
+                              )}
+                              {rec.rangeWarning && (
+                                <div className="font-mono text-[11px] text-amber-900 bg-amber-50 border border-amber-200 p-2">
+                                  Range advisory: {rec.rangeWarning}
+                                </div>
+                              )}
                               {rec.status === 'assumed' && (
                                 <div className="font-mono text-[11px] text-amber-900 bg-amber-50/70 border border-amber-200 p-2.5">
                                   Explicit Assumed Range ({MATERIAL_CLASS_LABELS[materialClass]}):{' '}
@@ -559,11 +620,17 @@ export function StageExtract({
                               )}
                               {rec.status === 'missing' && (
                                 <div className="font-mono text-[11px] text-slate-600">
-                                  Default labeled assumption if enabled for {MATERIAL_CLASS_LABELS[materialClass]}:{' '}
-                                  {formatEngineeringValue(def.defaultAssumedByClass[materialClass].value)} (
-                                  {formatEngineeringValue(def.defaultAssumedByClass[materialClass].min)}–
-                                  {formatEngineeringValue(def.defaultAssumedByClass[materialClass].max)}{' '}
-                                  {def.canonicalUnit}) — {def.defaultAssumedByClass[materialClass].note}
+                                  {isSupportedMaterialClass(materialClass) ? (
+                                    <>
+                                      Default labeled assumption if enabled for {MATERIAL_CLASS_LABELS[materialClass]}:{' '}
+                                      {formatEngineeringValue(def.defaultAssumedByClass[materialClass].value)} (
+                                      {formatEngineeringValue(def.defaultAssumedByClass[materialClass].min)}–
+                                      {formatEngineeringValue(def.defaultAssumedByClass[materialClass].max)}{' '}
+                                      {def.canonicalUnit}) — {def.defaultAssumedByClass[materialClass].note}
+                                    </>
+                                  ) : (
+                                    'No default assumed range available for an unsupported material class.'
+                                  )}
                                 </div>
                               )}
                             </div>

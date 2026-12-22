@@ -3,8 +3,10 @@ import {
   ApplicationUseCase,
   CoupledPairResult,
   createEmptyPropertyMap,
+  createNeutralServiceConditions,
   FailureModeId,
   FailureSimulationResult,
+  isSupportedMaterialClass,
   MATERIAL_CLASS_LABELS,
   MaterialClass,
   MaterialPropertyKey,
@@ -15,6 +17,7 @@ import {
   ScreeningResult,
   ServiceConditions,
   USE_CASE_LABELS,
+  VerificationStatus,
 } from './types';
 
 export interface RawExtractedProperty {
@@ -32,10 +35,15 @@ export function convertToCanonicalUnit(
   value: number,
   rawUnit: string | null | undefined,
 ): number {
-  if (!rawUnit) return value;
+  if (!rawUnit) {
+    if (key === 'densification_strain' && value > 1 && value <= 100) {
+      return value / 100;
+    }
+    return value;
+  }
   const u = rawUnit.trim().toLowerCase().replace(/\s+/g, '');
 
-  if (key === 'melting_point' || key === 'max_service_temp') {
+  if (key === 'melting_point' || key === 'max_service_temp' || key === 'glass_transition_temp') {
     if (u === '°c' || u === 'c' || u === 'degc' || u === 'celsius') {
       return value + 273.15;
     }
@@ -46,18 +54,41 @@ export function convertToCanonicalUnit(
 
   if (key === 'youngs_modulus') {
     if (u === 'mpa') return value / 1000;
+    if (u === 'kpa') return value / 1_000_000;
+    if (u === 'pa') return value / 1_000_000_000;
     if (u === 'psi') return value * 6.89476e-6;
+    if (u === 'ksi') return value * 6.89476e-3;
     if (u === 'msi') return value * 6.89476;
   }
 
-  if (key === 'yield_strength' || key === 'uts' || key === 'fatigue_limit' || key === 'ilss') {
+  if (
+    key === 'yield_strength' ||
+    key === 'uts' ||
+    key === 'fatigue_limit' ||
+    key === 'ilss' ||
+    key === 'plateau_stress'
+  ) {
     if (u === 'gpa') return value * 1000;
+    if (u === 'kpa') return value / 1000;
+    if (u === 'pa') return value / 1_000_000;
     if (u === 'ksi') return value * 6.89476;
     if (u === 'psi') return value * 0.00689476;
   }
 
+  if (key === 'densification_strain') {
+    if (u === '%' || u === 'pct' || u === 'percent') return value / 100;
+    if (value > 1 && value <= 100) return value / 100;
+  }
+
+  if (key === 'compression_set') {
+    if ((u === '—' || u === '-' || u === 'fraction') && value > 0 && value < 1) {
+      return value * 100;
+    }
+  }
+
   if (key === 'density') {
-    if (u === 'g/cm³' || u === 'g/cm3' || u === 'g/cc') return value * 1000;
+    if (u === 'g/cm³' || u === 'g/cm3' || u === 'g/cc' || u === 'mg/m³' || u === 'mg/m3') return value * 1000;
+    if (u === 'lb/ft³' || u === 'lb/ft3' || u === 'pcf' || u === 'lbs/ft3') return value * 16.01846;
   }
 
   if (key === 'thermal_expansion') {
@@ -81,10 +112,131 @@ export function convertToCanonicalUnit(
   return value;
 }
 
+const SUPERSCRIPT_MAP: Record<string, string> = {
+  '⁰': '0',
+  '¹': '1',
+  '²': '2',
+  '³': '3',
+  '⁴': '4',
+  '⁵': '5',
+  '⁶': '6',
+  '⁷': '7',
+  '⁸': '8',
+  '⁹': '9',
+  '⁻': '-',
+  '⁺': '+',
+};
+
+function normalizeScientificText(text: string): string {
+  // Normalize Unicode minus/dashes (preserve sign when preceded by whitespace/open-paren/equals)
+  const normalized = text
+    .replace(/[\u2212]/g, '-')
+    .replace(/[⁰¹²³⁴⁵⁶⁷⁸⁹⁻⁺]+/g, (seq) =>
+      seq
+        .split('')
+        .map((c) => SUPERSCRIPT_MAP[c] ?? c)
+        .join(''),
+    )
+    // Convert "6.9 × 10-6" or "6.9 x 10^-6" into standard "6.9e-6"
+    .replace(/(\d+(?:\.\d+)?)\s*[×xX*]\s*10\^?([+-]?\d+)/g, '$1e$2');
+  return normalized;
+}
+
+interface ParsedNumberMatch {
+  value: number;
+  unitHint: string | null;
+}
+
+const UNIT_HINT_REGEX =
+  /^\s*(°c|°f|degc|degf|celsius|fahrenheit|k\b|gpa|mpa|kpa|pa\b|psi|ksi|msi|g\/cm3|g\/cm³|g\/cc|kg\/m3|kg\/m³|lb\/ft3|lb\/ft³|pcf|%|pct|kv\/mm|kv\/cm|v\/um|v\/μm|mv\/m|mpy|um\/yr|μm\/yr|mm\/yr)/i;
+
+/**
+ * Extracts all numeric literals (including comma-grouped numbers and scientific notation)
+ * together with any immediately following unit token.
+ */
+export function extractNumericMatches(text: string): ParsedNumberMatch[] {
+  const prepared = normalizeScientificText(text);
+  const matches: ParsedNumberMatch[] = [];
+  // Match comma-separated integers/decimals and optional scientific exponent.
+  // Keep hyphen-ranges like "1800-2100" split into positive endpoints unless preceded by space/start/(/=/:
+  const re = /(?<![A-Za-z0-9.])(?:(?<=^|[\s(=:,;±])[+-])?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?(?:e[+-]?\d+)?/gi;
+
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(prepared)) !== null) {
+    const rawNum = m[0].replace(/,/g, '');
+    const parsed = Number(rawNum);
+    if (!Number.isFinite(parsed)) continue;
+    const after = prepared.slice(m.index + m[0].length, m.index + m[0].length + 18);
+    const unitMatch = UNIT_HINT_REGEX.exec(after);
+    const unitHint = unitMatch ? unitMatch[1] : null;
+    matches.push({ value: parsed, unitHint });
+
+    // For scientific notation like "6.9e-6", also push the mantissa (6.9) so CTE in 10^-6/K matches directly
+    if (/e[+-]?\d+$/i.test(rawNum)) {
+      const mantissa = Number(rawNum.split(/e/i)[0]);
+      if (Number.isFinite(mantissa)) {
+        matches.push({ value: mantissa, unitHint: null });
+      }
+    }
+  }
+  return matches;
+}
+
+function numbersRoughlyEqual(a: number, b: number, relTol = 0.005): boolean {
+  if (a === b) return true;
+  const scale = Math.max(Math.abs(a), Math.abs(b));
+  if (scale < 1e-12) return Math.abs(a - b) < 1e-12;
+  return Math.abs(a - b) / scale <= relTol;
+}
+
+/**
+ * Verifies that the extracted numeric value actually appears in the quoted source sentence,
+ * either directly (matching the stated number) or via an explicit unit conversion present in the sentence.
+ * Example: value=1100 MPa against "Flexural modulus is 11 MPa" returns FALSE.
+ */
+export function verifyValueInSentence(
+  key: MaterialPropertyKey,
+  value: number,
+  rawUnit: string | null | undefined,
+  sentence: string | null | undefined,
+): boolean {
+  if (!sentence || sentence.trim().length === 0 || !Number.isFinite(value)) return false;
+  const nums = extractNumericMatches(sentence);
+  if (nums.length === 0) return false;
+
+  const canonicalTarget = convertToCanonicalUnit(key, value, rawUnit);
+
+  for (const cand of nums) {
+    // 1. Direct match against raw extracted number (e.g. 4.78 in "4.78 MPa", 3420 in "3420 K")
+    if (numbersRoughlyEqual(cand.value, value, 0.005)) {
+      return true;
+    }
+    // 2. Match against canonical value ONLY when the sentence explicitly supplies a unit that converts to canonicalTarget
+    if (cand.unitHint) {
+      const convertedCand = convertToCanonicalUnit(key, cand.value, cand.unitHint);
+      if (numbersRoughlyEqual(convertedCand, canonicalTarget, 0.005)) {
+        return true;
+      }
+    }
+    // 3. Dimensionless percentage <-> fraction equivalence for densification_strain / compression_set
+    if (key === 'densification_strain' && cand.unitHint === '%' && numbersRoughlyEqual(cand.value / 100, canonicalTarget, 0.005)) {
+      return true;
+    }
+    // 4. Scientific CTE in sentence (e.g. "6.9e-6/K") matching canonical 6.9 (10^-6/K)
+    if (key === 'thermal_expansion' && cand.value > 0 && cand.value < 0.001 && numbersRoughlyEqual(cand.value * 1e6, canonicalTarget, 0.005)) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
 export function verifySourceSentence(reportText: string, sentence: string | null | undefined): boolean {
   if (!sentence || sentence.trim().length < 8) return false;
+  if (!reportText || reportText.trim().length === 0) return false;
+
   const norm = (s: string) =>
-    s
+    normalizeScientificText(s)
       .toLowerCase()
       .replace(/[^a-z0-9.+-]+/g, ' ')
       .trim();
@@ -92,13 +244,21 @@ export function verifySourceSentence(reportText: string, sentence: string | null
   const normSent = norm(sentence);
   if (normReport.includes(normSent)) return true;
 
+  // Every numeric value present in the quoted sentence MUST also appear in the report text
+  const sentNums = extractNumericMatches(sentence);
+  const reportNums = extractNumericMatches(reportText);
+  for (const sn of sentNums) {
+    const hasMatch = reportNums.some((rn) => numbersRoughlyEqual(sn.value, rn.value, 0.002));
+    if (!hasMatch) return false;
+  }
+
   const tokens = normSent.split(' ').filter((t) => t.length >= 2);
   if (tokens.length < 3) return false;
   let hits = 0;
   for (const tok of tokens) {
     if (normReport.includes(tok)) hits++;
   }
-  return hits / tokens.length >= 0.78;
+  return hits / tokens.length >= 0.82;
 }
 
 export function normalizeExtractedProperties(
@@ -109,6 +269,7 @@ export function normalizeExtractedProperties(
   const map = createEmptyPropertyMap();
   const isBinary = Boolean(options.isBinaryAttachment);
   const sourceFileName = options.sourceFileName ?? null;
+  const hasReportText = reportText.trim().length > 0;
 
   for (const item of rawItems) {
     const key = item.key as MaterialPropertyKey;
@@ -118,9 +279,13 @@ export function normalizeExtractedProperties(
     if (!item.sourceSentence || item.sourceSentence.trim().length === 0) continue;
 
     const canonicalVal = convertToCanonicalUnit(key, item.value, item.unit);
+    if (!Number.isFinite(canonicalVal)) continue;
+
+    // Never drop finite values silently! Flag an advisory if outside typical bounds.
     const [boundLo, boundHi] = def.validBounds;
-    if (canonicalVal < boundLo * 0.1 || canonicalVal > boundHi * 10) {
-      continue;
+    let rangeWarning: string | null = null;
+    if (canonicalVal < boundLo || canonicalVal > boundHi) {
+      rangeWarning = `Value (${formatEngineeringValue(canonicalVal, def.canonicalUnit)}) lies outside typical range [${boundLo}–${boundHi} ${def.canonicalUnit}]; kept as extracted — verify units.`;
     }
 
     const canonicalMin =
@@ -132,10 +297,43 @@ export function normalizeExtractedProperties(
         ? convertToCanonicalUnit(key, item.max, item.unit)
         : null;
 
-    const lo = canonicalMin !== null && canonicalMax !== null ? Math.min(canonicalMin, canonicalMax) : canonicalMin;
-    const hi = canonicalMin !== null && canonicalMax !== null ? Math.max(canonicalMin, canonicalMax) : canonicalMax;
+    const lo =
+      canonicalMin !== null && canonicalMax !== null
+        ? Math.min(canonicalMin, canonicalMax)
+        : canonicalMin;
+    const hi =
+      canonicalMin !== null && canonicalMax !== null
+        ? Math.max(canonicalMin, canonicalMax)
+        : canonicalMax;
 
-    const verifiedInText = reportText.trim().length > 0 && verifySourceSentence(reportText, item.sourceSentence);
+    const sentence = item.sourceSentence.trim();
+    const valueMatchesSentence = verifyValueInSentence(key, item.value, item.unit, sentence);
+    // Only check against real user-supplied text (NOT AI-generated documentExcerpt from a binary PDF/image)
+    const sentenceInText = !isBinary && hasReportText && verifySourceSentence(reportText, sentence);
+
+    let verificationStatus: VerificationStatus;
+    let verificationNote: string | null = null;
+    let sourceVerified = false;
+
+    if (!valueMatchesSentence) {
+      verificationStatus = 'mismatch';
+      sourceVerified = false;
+      verificationNote = `Extracted value (${item.value}${item.unit ? ` ${item.unit}` : ''}) was not found in the quoted source sentence.`;
+    } else if (isBinary) {
+      // Binary PDF/image content cannot be independently verified verbatim in the client
+      verificationStatus = 'unverified';
+      sourceVerified = false;
+      verificationNote =
+        'Extracted from binary PDF/image — raw document text cannot be independently verified; confirm against the original file.';
+    } else if (sentenceInText) {
+      verificationStatus = 'verified';
+      sourceVerified = true;
+      verificationNote = null;
+    } else {
+      verificationStatus = 'unverified';
+      sourceVerified = false;
+      verificationNote = 'Quoted source sentence could not be matched verbatim in the input report.';
+    }
 
     map[key] = {
       key,
@@ -145,10 +343,13 @@ export function normalizeExtractedProperties(
       max: hi,
       rawValueText: item.rawValueText ?? String(item.value),
       rawUnit: item.unit ?? def.canonicalUnit,
-      sourceSentence: item.sourceSentence.trim(),
+      sourceSentence: sentence,
       assumptionNote: null,
-      sourceVerified: verifiedInText || isBinary,
-      sourceOrigin: isBinary && !verifiedInText ? 'file' : 'text',
+      sourceVerified,
+      verificationStatus,
+      verificationNote,
+      rangeWarning,
+      sourceOrigin: isBinary ? 'file' : 'text',
       sourceFileName,
     };
   }
@@ -161,6 +362,11 @@ const POSITIVE_SERVICE_FIELDS: (keyof ServiceConditions)[] = [
   'serviceHours',
   'wallThicknessMm',
   'unsupportedSpanMm',
+  'impactAreaCm2',
+  'padThicknessMm',
+  'impactTempMinK',
+  'impactTempMaxK',
+  'impactRepeatCount',
 ];
 
 const NON_NEGATIVE_SERVICE_FIELDS: (keyof ServiceConditions)[] = [
@@ -172,6 +378,7 @@ const NON_NEGATIVE_SERVICE_FIELDS: (keyof ServiceConditions)[] = [
   'interlaminarShearMPa',
   'electricFieldKVmm',
   'matingCtePpmK',
+  'impactEnergyJ',
 ];
 
 export function mergeSuggestedServiceConditions(
@@ -198,6 +405,18 @@ export function mergeSuggestedServiceConditions(
     next.oxidizingAtmosphere = sc.oxidizingAtmosphere;
   }
   return next;
+}
+
+/**
+ * Builds a clean-slate ServiceConditions object from neutral ambient defaults for a newly extracted material,
+ * ensuring no service conditions (e.g. 1720 K or oxidizingAtmosphere=true) ever leak from a previous material.
+ */
+export function buildFreshServiceConditions(
+  useCase: ApplicationUseCase,
+  suggested: unknown,
+): ServiceConditions {
+  const base = createNeutralServiceConditions(useCase);
+  return mergeSuggestedServiceConditions(base, suggested);
 }
 
 export function buildExplanationPayload(params: {
@@ -227,10 +446,17 @@ export function buildExplanationPayload(params: {
     materialName,
     classification,
     materialClass,
+    unsupportedMaterial: !isSupportedMaterialClass(materialClass),
     useCase,
     serviceConditions: service,
     dataProvenance: {
       extractedCount: PROPERTY_DEFINITIONS.filter((d) => properties[d.key].status === 'extracted').length,
+      verifiedCount: PROPERTY_DEFINITIONS.filter(
+        (d) => properties[d.key].status === 'extracted' && properties[d.key].sourceVerified,
+      ).length,
+      unverifiedCount: PROPERTY_DEFINITIONS.filter(
+        (d) => properties[d.key].status === 'extracted' && !properties[d.key].sourceVerified,
+      ).length,
       assumedProperties: PROPERTY_DEFINITIONS.filter((d) => properties[d.key].status === 'assumed').map(
         (d) => `${d.label} (${d.symbol})`,
       ),
@@ -272,6 +498,10 @@ export function applyAssumedRange(
   key: MaterialPropertyKey,
   materialClass: MaterialClass,
 ): MaterialPropertyMap {
+  // Never borrow composite or structural alloy values for an unsupported material class
+  if (!isSupportedMaterialClass(materialClass)) {
+    return props;
+  }
   const def = PROPERTY_DEF_MAP[key];
   const preset = def.defaultAssumedByClass[materialClass];
   return {
@@ -287,6 +517,9 @@ export function applyAssumedRange(
       sourceSentence: null,
       assumptionNote: preset.note,
       sourceVerified: false,
+      verificationStatus: undefined,
+      verificationNote: null,
+      rangeWarning: null,
       sourceOrigin: undefined,
       sourceFileName: null,
     },
@@ -310,6 +543,9 @@ export function clearPropertyToMissing(
       sourceSentence: null,
       assumptionNote: null,
       sourceVerified: false,
+      verificationStatus: undefined,
+      verificationNote: null,
+      rangeWarning: null,
       sourceOrigin: undefined,
       sourceFileName: null,
     },
@@ -342,6 +578,10 @@ export function generateMarkdownReport(params: {
   } = params;
 
   const extractedCount = PROPERTY_DEFINITIONS.filter((d) => properties[d.key].status === 'extracted').length;
+  const verifiedCount = PROPERTY_DEFINITIONS.filter(
+    (d) => properties[d.key].status === 'extracted' && properties[d.key].sourceVerified,
+  ).length;
+  const unverifiedCount = extractedCount - verifiedCount;
   const assumedCount = PROPERTY_DEFINITIONS.filter((d) => properties[d.key].status === 'assumed').length;
   const missingCount = PROPERTY_DEFINITIONS.filter((d) => properties[d.key].status === 'missing').length;
   const includedModes = screening.filter((s) => s.selection.included);
@@ -351,8 +591,15 @@ export function generateMarkdownReport(params: {
   lines.push(`# LimitState Engineering Vulnerability & Failure Report`);
   lines.push(`**Material:** ${materialName} (${classification})`);
   lines.push(`**Material Family × Intended Use:** ${MATERIAL_CLASS_LABELS[materialClass]} × ${USE_CASE_LABELS[useCase]}`);
+  if (!isSupportedMaterialClass(materialClass)) {
+    lines.push(
+      `**UNSUPPORTED MATERIAL CLASS:** No calibrated constitutive failure models or assumed property ranges exist for this material class. LimitState refuses to borrow composite or metal assumptions.`,
+    );
+  }
   lines.push(`**Selected Test Battery:** ${includedModes.length} Active / ${excludedModes.length} Excluded by Material × Use`);
-  lines.push(`**Data Provenance:** ${extractedCount} Extracted · ${assumedCount} Labeled Assumed · ${missingCount} Missing`);
+  lines.push(
+    `**Data Provenance:** ${verifiedCount} Verified Extracted · ${unverifiedCount} Unverified Extracted · ${assumedCount} Labeled Assumed · ${missingCount} Missing`,
+  );
   lines.push(`**Generated:** ${new Date().toISOString()}`);
   lines.push('');
 
@@ -373,6 +620,11 @@ export function generateMarkdownReport(params: {
   lines.push(`- Service Exposure: ${service.serviceHours.toLocaleString()} hours (${(service.serviceHours / 8760).toFixed(2)} yr)`);
   lines.push(`- Wall Thickness / Unsupported Span: ${service.wallThicknessMm} mm / ${service.unsupportedSpanMm} mm`);
   lines.push(`- Inspection Flaw Depth (a_0): ${service.initialFlawMm} mm (Y = ${service.geometryFactorY})`);
+  if (service.impactEnergyJ > 0 || useCase === 'impact_protection') {
+    lines.push(
+      `- Impact Service Envelope: ${service.impactEnergyJ} J over ${service.impactAreaCm2} cm² (${service.padThicknessMm} mm pad), Hot/Cold ${service.impactTempMinK}–${service.impactTempMaxK} K, ${service.impactRepeatCount} repeat hits`,
+    );
+  }
   if (service.electricFieldKVmm > 0) lines.push(`- Applied Electric Field: ${service.electricFieldKVmm} kV/mm`);
   if (service.neutronDoseDpa > 0) lines.push(`- Accumulated Radiation Dose: ${service.neutronDoseDpa} dpa`);
   lines.push('');
@@ -387,13 +639,21 @@ export function generateMarkdownReport(params: {
       rec.min !== null && rec.max !== null
         ? `${formatEngineeringValue(rec.min)} – ${formatEngineeringValue(rec.max)}`
         : '—';
+    const statusLabel =
+      rec.status === 'extracted'
+        ? rec.verificationStatus === 'mismatch'
+          ? 'UNVERIFIED (VALUE MISMATCH)'
+          : rec.sourceVerified
+            ? 'EXTRACTED (VERIFIED)'
+            : 'EXTRACTED (UNVERIFIED)'
+        : rec.status.toUpperCase();
     const note =
       rec.status === 'extracted'
-        ? `"${(rec.sourceSentence ?? '').replace(/\|/g, '/')}"`
+        ? `"${(rec.sourceSentence ?? '').replace(/\|/g, '/')}"${rec.verificationNote ? ` [${rec.verificationNote}]` : ''}`
         : rec.status === 'assumed'
           ? `[ASSUMED] ${rec.assumptionNote ?? ''}`
           : 'Not reported in source text';
-    lines.push(`| ${def.label} | ${def.symbol} | ${rec.status.toUpperCase()} | ${nom} | ${rng} | ${def.canonicalUnit} | ${note} |`);
+    lines.push(`| ${def.label} | ${def.symbol} | ${statusLabel} | ${nom} | ${rng} | ${def.canonicalUnit} | ${note} |`);
   }
   lines.push('');
 

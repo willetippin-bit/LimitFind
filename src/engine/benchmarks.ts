@@ -28,6 +28,10 @@ function makeExtracted(
     sourceSentence,
     assumptionNote: null,
     sourceVerified: true,
+    verificationStatus: 'verified' as const,
+    verificationNote: null,
+    rangeWarning: null,
+    sourceOrigin: 'text' as const,
   };
 }
 
@@ -114,6 +118,15 @@ Elastic modulus is 94 GPa (88 to 100 GPa) with Poisson's ratio 0.36 (0.34 to 0.3
 3. Preliminary Fatigue & Uncharacterized Data
 Cyclic four-point bending gives an endurance strength of 440 MPa (290 to 590 MPa) at 10⁷ cycles; however, the Basquin S-N slope was not fitted due to limited cycle sweeps. Seawater chloride corrosion rates have not yet been characterized in laboratory trials.`;
 
+const MICROCELL_PU45_REPORT = `ENGINEERING FOAM DATASHEET — MICROCELL-PU45 (VISCOELASTIC IMPACT FOAM)
+Reference Standard: ASTM D3574 Cellular Urethane & EN 1078 / ASTM F1446 Impact Liner Testing
+
+1. Physical & Flexural Stiffness Profile
+MicroCell-PU45 is a microcellular open-cell polyurethane impact-absorbing foam engineered for helmet liners and protective equipment padding. Bulk density measures 190 kg/m³ (178 to 202 kg/m³). Three-point flexural testing yields a flexural modulus of 4.78 MPa (4.20 to 5.36 MPa) and a Poisson's ratio of 0.16 (0.12 to 0.20). Tensile onset yield strength is 0.92 MPa (0.78 to 1.06 MPa) with ultimate tensile strength 1.65 MPa (1.40 to 1.90 MPa).
+
+2. Impact Absorption, Thermal Window & Repeat-Hit Durability
+Dynamic compression plateau stress σ_pl averages 0.62 MPa (0.54 to 0.70 MPa) across the energy-absorption plateau up to a densification lock-up strain ε_D of 0.74 (0.70 to 0.78). Differential scanning calorimetry places the viscoelastic glass transition temperature T_g at 248 K (242 to 254 K, −25 °C), while continuous thermal softening limits maximum service temperature T_max to 368 K (358 to 378 K, +95 °C) and thermal decomposition begins near 475 K (455 to 495 K). Standard ASTM D3574 compression set (50% deflection, 22 h) is 11.0% (8.5 to 14.0%), enabling multi-impact durability with moderate per-hit thickness loss.`;
+
 export const MATERIAL_PRESETS: MaterialPreset[] = [
   {
     id: 'valkyrie-x',
@@ -140,6 +153,12 @@ export const MATERIAL_PRESETS: MaterialPreset[] = [
       electricFieldKVmm: 0,
       matingCtePpmK: 9.0,
       oxidizingAtmosphere: true,
+      impactEnergyJ: 0,
+      impactAreaCm2: 30,
+      padThicknessMm: 20,
+      impactTempMinK: 253,
+      impactTempMaxK: 323,
+      impactRepeatCount: 1,
     },
     properties: buildPropMap([
       makeExtracted('melting_point', 3420, 3300, 3540, '3420 (±120)', 'K', 'Differential thermal analysis places the solidus melting point at 3420 K (±120 K).'),
@@ -193,6 +212,12 @@ export const MATERIAL_PRESETS: MaterialPreset[] = [
       electricFieldKVmm: 15.8,
       matingCtePpmK: 16.5, // Direct-bonded copper metallization!
       oxidizingAtmosphere: false,
+      impactEnergyJ: 0,
+      impactAreaCm2: 30,
+      padThicknessMm: 20,
+      impactTempMinK: 253,
+      impactTempMaxK: 323,
+      impactRepeatCount: 1,
     },
     properties: buildPropMap([
       makeExtracted('melting_point', 2480, 2390, 2570, '2480 (±90)', 'K', 'Thermal analysis shows stability to a sublimation/decomposition point of 2480 K (±90 K), while electrical insulation leakage restricts continuous service temperature to 1150 K (1020 to 1280 K).'),
@@ -242,6 +267,12 @@ export const MATERIAL_PRESETS: MaterialPreset[] = [
       electricFieldKVmm: 0,
       matingCtePpmK: 16.0,
       oxidizingAtmosphere: true,
+      impactEnergyJ: 0,
+      impactAreaCm2: 30,
+      padThicknessMm: 20,
+      impactTempMinK: 253,
+      impactTempMaxK: 323,
+      impactRepeatCount: 1,
     },
     properties: buildPropMap([
       makeExtracted('melting_point', 1673, 1648, 1698, '1673 (1648–1698)', 'K', 'AISI 316L exhibits a solidus melting point of 1673 K (1648 to 1698 K).'),
@@ -296,6 +327,12 @@ export const MATERIAL_PRESETS: MaterialPreset[] = [
       electricFieldKVmm: 0,
       matingCtePpmK: 16.5,
       oxidizingAtmosphere: false,
+      impactEnergyJ: 0,
+      impactAreaCm2: 30,
+      padThicknessMm: 20,
+      impactTempMinK: 253,
+      impactTempMaxK: 323,
+      impactRepeatCount: 1,
     },
     properties: buildPropMap([
       makeExtracted('melting_point', 3695, 3675, 3715, '3695 (3675–3715)', 'K', 'Pure tungsten possesses a melting point of 3695 K (3675 to 3715 K).'),
@@ -350,6 +387,12 @@ export const MATERIAL_PRESETS: MaterialPreset[] = [
       electricFieldKVmm: 0,
       matingCtePpmK: 8.6,
       oxidizingAtmosphere: true,
+      impactEnergyJ: 0,
+      impactAreaCm2: 30,
+      padThicknessMm: 20,
+      impactTempMinK: 253,
+      impactTempMaxK: 323,
+      impactRepeatCount: 1,
     },
     properties: buildPropMap([
       makeExtracted('melting_point', 1923, 1877, 1933, '1923 (1877–1933)', 'K', 'Ti-6Al-4V melts at 1923 K (1877 to 1933 K), with maximum continuous structural service limited to 673 K (648 to 698 K, 400 °C) due to oxygen diffusion and alpha-case embrittlement.'),
@@ -403,6 +446,12 @@ export const MATERIAL_PRESETS: MaterialPreset[] = [
       electricFieldKVmm: 0,
       matingCtePpmK: 9.4,
       oxidizingAtmosphere: false,
+      impactEnergyJ: 0,
+      impactAreaCm2: 30,
+      padThicknessMm: 20,
+      impactTempMinK: 253,
+      impactTempMaxK: 323,
+      impactRepeatCount: 1,
     },
     properties: buildPropMap([
       makeExtracted('melting_point', 890, 860, 920, '890 (±30)', 'K', 'Calorimetry identifies crystallization onset at 890 K (±30 K), restricting maximum continuous service temperature to 610 K (570 to 650 K) to prevent devitrification embrittlement.'),
@@ -422,6 +471,58 @@ export const MATERIAL_PRESETS: MaterialPreset[] = [
       { modeId: 'yield_fracture', applicable: true, rationale: 'Wide K_Ic scatter (22–64 MPa·√m) puts fracture stress well below the 1780 MPa yield ceiling.' },
       { modeId: 'fatigue', applicable: true, rationale: 'Dive pressure cycling applies, but missing Basquin slope b prevents exact N-cycle scaling until assumed.' },
       { modeId: 'corrosion', applicable: true, rationale: 'Deep-ocean saline environment makes corrosion critical, yet recession rate is unmeasured.' },
+    ],
+  },
+  {
+    id: 'microcell-pu45',
+    name: 'MicroCell-PU45 (Impact Foam)',
+    classification: 'handbook_benchmark',
+    materialClass: 'polymer_foam',
+    useCase: 'impact_protection',
+    subtitle: 'Cellular polyurethane foam · Protective helmet/padding liner (selects impact energy, hot/cold T_g window, repeat hits; excludes oxidation & dielectric)',
+    reportText: MICROCELL_PU45_REPORT,
+    serviceConditions: {
+      operatingTempK: 295,
+      deltaTempK: 0,
+      appliedStressMPa: 0.4,
+      cyclicStressAmpMPa: 0.2,
+      targetCycles: 1e5,
+      serviceHours: 8760,
+      neutronDoseDpa: 0,
+      corrosiveEnvSeverity: 0,
+      wallThicknessMm: 22,
+      initialFlawMm: 0.5,
+      geometryFactorY: 1.12,
+      unsupportedSpanMm: 80,
+      interlaminarShearMPa: 0,
+      electricFieldKVmm: 0,
+      matingCtePpmK: 85,
+      oxidizingAtmosphere: false,
+      impactEnergyJ: 36,
+      impactAreaCm2: 40,
+      padThicknessMm: 25,
+      impactTempMinK: 253, // -20 °C cold drop test
+      impactTempMaxK: 328, // +55 °C hot conditioning test
+      impactRepeatCount: 5,
+    },
+    properties: buildPropMap([
+      makeExtracted('density', 190, 178, 202, '190 (178–202)', 'kg/m³', 'Bulk density measures 190 kg/m³ (178 to 202 kg/m³).'),
+      makeExtracted('youngs_modulus', 0.00478, 0.0042, 0.00536, '4.78 (4.20–5.36)', 'MPa', "Three-point flexural testing yields a flexural modulus of 4.78 MPa (4.20 to 5.36 MPa) and a Poisson's ratio of 0.16 (0.12 to 0.20)."),
+      makeExtracted('poissons_ratio', 0.16, 0.12, 0.20, '0.16 (0.12–0.20)', '—', "Three-point flexural testing yields a flexural modulus of 4.78 MPa (4.20 to 5.36 MPa) and a Poisson's ratio of 0.16 (0.12 to 0.20)."),
+      makeExtracted('yield_strength', 0.92, 0.78, 1.06, '0.92 (0.78–1.06)', 'MPa', 'Tensile onset yield strength is 0.92 MPa (0.78 to 1.06 MPa) with ultimate tensile strength 1.65 MPa (1.40 to 1.90 MPa).'),
+      makeExtracted('uts', 1.65, 1.40, 1.90, '1.65 (1.40–1.90)', 'MPa', 'Tensile onset yield strength is 0.92 MPa (0.78 to 1.06 MPa) with ultimate tensile strength 1.65 MPa (1.40 to 1.90 MPa).'),
+      makeExtracted('plateau_stress', 0.62, 0.54, 0.70, '0.62 (0.54–0.70)', 'MPa', 'Dynamic compression plateau stress σ_pl averages 0.62 MPa (0.54 to 0.70 MPa) across the energy-absorption plateau up to a densification lock-up strain ε_D of 0.74 (0.70 to 0.78).'),
+      makeExtracted('densification_strain', 0.74, 0.70, 0.78, '0.74 (0.70–0.78)', '—', 'Dynamic compression plateau stress σ_pl averages 0.62 MPa (0.54 to 0.70 MPa) across the energy-absorption plateau up to a densification lock-up strain ε_D of 0.74 (0.70 to 0.78).'),
+      makeExtracted('glass_transition_temp', 248, 242, 254, '248 (242–254)', 'K', 'Differential scanning calorimetry places the viscoelastic glass transition temperature T_g at 248 K (242 to 254 K, −25 °C), while continuous thermal softening limits maximum service temperature T_max to 368 K (358 to 378 K, +95 °C) and thermal decomposition begins near 475 K (455 to 495 K).'),
+      makeExtracted('max_service_temp', 368, 358, 378, '368 (358–378)', 'K', 'Differential scanning calorimetry places the viscoelastic glass transition temperature T_g at 248 K (242 to 254 K, −25 °C), while continuous thermal softening limits maximum service temperature T_max to 368 K (358 to 378 K, +95 °C) and thermal decomposition begins near 475 K (455 to 495 K).'),
+      makeExtracted('melting_point', 475, 455, 495, '475 (455–495)', 'K', 'Differential scanning calorimetry places the viscoelastic glass transition temperature T_g at 248 K (242 to 254 K, −25 °C), while continuous thermal softening limits maximum service temperature T_max to 368 K (358 to 378 K, +95 °C) and thermal decomposition begins near 475 K (455 to 495 K).'),
+      makeExtracted('compression_set', 11.0, 8.5, 14.0, '11.0 (8.5–14.0)', '%', 'Standard ASTM D3574 compression set (50% deflection, 22 h) is 11.0% (8.5 to 14.0%), enabling multi-impact durability with moderate per-hit thickness loss.'),
+    ]),
+    aiSuggestions: [
+      { modeId: 'impact_energy', applicable: true, rationale: 'Primary role is absorbing 36 J kinetic strikes without hitting cellular densification lock-up.' },
+      { modeId: 'impact_thermal_window', applicable: true, rationale: 'Cold drop conditioning at 253 K (−20 °C) approaches T_g (248 K), driving viscoelastic stiffening.' },
+      { modeId: 'impact_repeat_hits', applicable: true, rationale: '11% permanent compression set causes progressive energy-absorption loss across 5 repeated hits.' },
+      { modeId: 'overheating', applicable: true, rationale: 'Continuous thermal ceiling is limited to 368 K (+95 °C).' },
     ],
   },
 ];
@@ -589,6 +690,34 @@ export const HANDBOOK_BENCHMARK_CASES: HandbookBenchmarkCase[] = [
     handbookRange: [500, 610],
     unit: 'MPa',
     tolerancePct: 6,
+  },
+  {
+    id: 'pu45-impact-energy',
+    materialPresetId: 'microcell-pu45',
+    materialName: 'MicroCell-PU45 (Impact Foam)',
+    modeId: 'impact_energy',
+    checkLabel: 'Single-Strike Gibson-Ashby Impact Energy Limit (100 cm³ pad)',
+    referenceSource: 'Gibson & Ashby Cellular Solids / ASTM F1446 Liner Calibration',
+    conditionSummary: 'A = 40 cm², h = 25 mm, σ_pl = 0.62 MPa, ε_D = 0.74',
+    serviceOverride: { impactAreaCm2: 40, padThicknessMm: 25, impactEnergyJ: 36 },
+    handbookValue: 39.0,
+    handbookRange: [35.0, 43.0],
+    unit: 'J',
+    tolerancePct: 5,
+  },
+  {
+    id: 'pu45-cold-impact',
+    materialPresetId: 'microcell-pu45',
+    materialName: 'MicroCell-PU45 (Impact Foam)',
+    modeId: 'impact_thermal_window',
+    checkLabel: 'Cold-Conditioned Impact Energy Limit at −20 °C (253 K)',
+    referenceSource: 'ASTM F1446 Cold Anvil Conditioning (T_g = 248 K)',
+    conditionSummary: 'T_cold = 253 K, T_hot = 328 K, A = 40 cm², h = 25 mm',
+    serviceOverride: { impactTempMinK: 253, impactTempMaxK: 328, impactAreaCm2: 40, padThicknessMm: 25, impactEnergyJ: 36 },
+    handbookValue: 30.2,
+    handbookRange: [26.0, 34.5],
+    unit: 'J',
+    tolerancePct: 8,
   },
 ];
 

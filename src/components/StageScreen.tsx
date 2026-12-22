@@ -5,6 +5,7 @@ import { getUseCaseSummary } from '../engine/testSelector';
 import {
   ApplicationUseCase,
   FailureModeId,
+  isSupportedMaterialClass,
   MATERIAL_CLASS_LABELS,
   MaterialClass,
   MaterialPropertyKey,
@@ -65,7 +66,7 @@ export function StageScreen({
             Material × Use Failure Mode Screening — {materialName}
           </h1>
           <p className="text-sm text-slate-600 mt-1 max-w-3xl">
-            Tests are selected from the 12-mode closed physics library according to material compatibility and
+            Tests are selected from the 15-mode closed physics library according to material compatibility and
             application stressors, then ranked by how closely expected service conditions approach each limit.
           </p>
         </div>
@@ -149,7 +150,23 @@ export function StageScreen({
         </div>
 
         <div className="divide-y divide-slate-200 border border-slate-200 bg-white">
-          {activeModes.map((sc, idx) => {
+          {!isSupportedMaterialClass(materialClass) ? (
+            <div className="p-6 bg-amber-50/70 text-xs text-amber-950 space-y-1.5">
+              <div className="font-semibold text-sm text-amber-950">
+                Unsupported Material — No Failure Tests Activated
+              </div>
+              <p className="leading-relaxed">
+                LimitState has no validated constitutive models for an unsupported/unclassified material and will not
+                borrow composite or structural metal equations. Select a supported Material Family above (including
+                Elastomer / Viscoelastic Polymer or Cellular / Impact Foam) if applicable.
+              </p>
+            </div>
+          ) : activeModes.length === 0 ? (
+            <div className="p-6 text-xs text-slate-600">
+              No failure modes are currently active. Enable compatible modes below or reset manual overrides.
+            </div>
+          ) : (
+            activeModes.map((sc, idx) => {
             const utilPct = sc.utilizationRatio !== null ? sc.utilizationRatio * 100 : null;
             const barWidth = utilPct !== null ? Math.min(100, Math.max(0, utilPct)) : 0;
 
@@ -287,7 +304,8 @@ export function StageScreen({
                 </div>
               </div>
             );
-          })}
+          })
+          )}
         </div>
       </div>
 

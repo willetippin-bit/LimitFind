@@ -1,12 +1,16 @@
 export type MaterialPropertyKey =
   | 'melting_point'
   | 'max_service_temp'
+  | 'glass_transition_temp'
   | 'density'
   | 'youngs_modulus'
   | 'poissons_ratio'
   | 'yield_strength'
   | 'uts'
   | 'fracture_toughness'
+  | 'plateau_stress'
+  | 'densification_strain'
+  | 'compression_set'
   | 'thermal_conductivity'
   | 'thermal_expansion'
   | 'fatigue_limit'
@@ -22,7 +26,9 @@ export type MaterialPropertyKey =
 
 export type PropertyStatus = 'extracted' | 'assumed' | 'missing';
 
-export type MaterialClass =
+export type VerificationStatus = 'verified' | 'unverified' | 'mismatch';
+
+export type SupportedMaterialClass =
   | 'austenitic_steel'
   | 'refractory_metal'
   | 'titanium_alloy'
@@ -30,7 +36,11 @@ export type MaterialClass =
   | 'metallic_glass'
   | 'polymer_composite'
   | 'dielectric_ceramic'
+  | 'elastomer'
+  | 'polymer_foam'
   | 'general_structural';
+
+export type MaterialClass = SupportedMaterialClass | 'unsupported';
 
 export type ApplicationUseCase =
   | 'hypersonic_thermal'
@@ -40,6 +50,7 @@ export type ApplicationUseCase =
   | 'high_voltage_electronics'
   | 'cryogenic_vessel'
   | 'industrial_chemical'
+  | 'impact_protection'
   | 'general_mechanical';
 
 export const MATERIAL_CLASS_LABELS: Record<MaterialClass, string> = {
@@ -50,7 +61,10 @@ export const MATERIAL_CLASS_LABELS: Record<MaterialClass, string> = {
   metallic_glass: 'Bulk Metallic Glass',
   polymer_composite: 'Polymer-Matrix Composite',
   dielectric_ceramic: 'Technical Dielectric Ceramic',
+  elastomer: 'Elastomer / Viscoelastic Polymer',
+  polymer_foam: 'Cellular / Impact Foam',
   general_structural: 'General Structural Alloy',
+  unsupported: 'Unsupported / Unclassified Material',
 };
 
 export const USE_CASE_LABELS: Record<ApplicationUseCase, string> = {
@@ -61,19 +75,24 @@ export const USE_CASE_LABELS: Record<ApplicationUseCase, string> = {
   high_voltage_electronics: 'High-Voltage Power Electronics / Substrate',
   cryogenic_vessel: 'Cryogenic Storage & Thermal Cycling',
   industrial_chemical: 'High-Temp Chemical / Steam Processing',
+  impact_protection: 'Impact Absorption / Protective Padding & Helmets',
   general_mechanical: 'General Mechanical / Structural Service',
 };
+
+export function isSupportedMaterialClass(mc: MaterialClass): mc is SupportedMaterialClass {
+  return mc !== 'unsupported';
+}
 
 export interface PropertyDefinition {
   key: MaterialPropertyKey;
   label: string;
   symbol: string;
   canonicalUnit: string;
-  category: 'thermal' | 'mechanical' | 'fatigue_creep' | 'environmental' | 'functional';
+  category: 'thermal' | 'mechanical' | 'impact' | 'fatigue_creep' | 'environmental' | 'functional';
   description: string;
   validBounds: [number, number];
   defaultAssumedByClass: Record<
-    MaterialClass,
+    SupportedMaterialClass,
     { value: number; min: number; max: number; note: string }
   >;
 }
@@ -89,6 +108,9 @@ export interface MaterialPropertyRecord {
   sourceSentence: string | null;
   assumptionNote: string | null;
   sourceVerified: boolean;
+  verificationStatus?: VerificationStatus;
+  verificationNote?: string | null;
+  rangeWarning?: string | null;
   sourceOrigin?: 'text' | 'file';
   sourceFileName?: string | null;
 }
@@ -107,12 +129,62 @@ export interface ServiceConditions {
   wallThicknessMm: number;
   initialFlawMm: number;
   geometryFactorY: number;
-  // Additional domain-specific service stressors
+  // Domain-specific structural / electrical / thermal stressors
   unsupportedSpanMm: number; // for buckling
   interlaminarShearMPa: number; // for composites / laminates
   electricFieldKVmm: number; // for high-voltage dielectrics
   matingCtePpmK: number; // mating substrate CTE for thermal mismatch (10^-6 / K)
   oxidizingAtmosphere: boolean; // whether dry high-temp oxidizing gas is present
+  // Impact protection stressors (elastomers & foams)
+  impactEnergyJ: number; // single-strike kinetic impact energy (J)
+  impactAreaCm2: number; // effective striker/anvil contact footprint (cm²)
+  padThicknessMm: number; // cushion / liner thickness (mm)
+  impactTempMinK: number; // cold impact test extreme (K)
+  impactTempMaxK: number; // hot impact test extreme (K)
+  impactRepeatCount: number; // required repeated impacts on same site
+}
+
+export const NEUTRAL_SERVICE_CONDITIONS: ServiceConditions = {
+  operatingTempK: 295, // 22 °C ambient room temperature
+  deltaTempK: 0,
+  appliedStressMPa: 0,
+  cyclicStressAmpMPa: 0,
+  targetCycles: 1e6,
+  serviceHours: 8760,
+  neutronDoseDpa: 0,
+  corrosiveEnvSeverity: 0,
+  wallThicknessMm: 10,
+  initialFlawMm: 0.5,
+  geometryFactorY: 1.12,
+  unsupportedSpanMm: 100,
+  interlaminarShearMPa: 0,
+  electricFieldKVmm: 0,
+  matingCtePpmK: 10,
+  oxidizingAtmosphere: false,
+  impactEnergyJ: 0,
+  impactAreaCm2: 30,
+  padThicknessMm: 20,
+  impactTempMinK: 253, // -20 °C
+  impactTempMaxK: 323, // +50 °C
+  impactRepeatCount: 1,
+};
+
+export function createNeutralServiceConditions(
+  useCase?: ApplicationUseCase,
+): ServiceConditions {
+  if (useCase === 'impact_protection') {
+    return {
+      ...NEUTRAL_SERVICE_CONDITIONS,
+      operatingTempK: 295,
+      impactEnergyJ: 40,
+      impactAreaCm2: 35,
+      padThicknessMm: 22,
+      impactTempMinK: 253, // -20 °C
+      impactTempMaxK: 323, // +50 °C
+      impactRepeatCount: 5,
+    };
+  }
+  return { ...NEUTRAL_SERVICE_CONDITIONS };
 }
 
 export type FailureModeId =
@@ -127,13 +199,16 @@ export type FailureModeId =
   | 'corrosion'
   | 'oxidation_ablation'
   | 'radiation_damage'
-  | 'dielectric_breakdown';
+  | 'dielectric_breakdown'
+  | 'impact_energy'
+  | 'impact_thermal_window'
+  | 'impact_repeat_hits';
 
 export interface FailureModeSpec {
   id: FailureModeId;
   name: string;
   shortName: string;
-  domain: 'thermal' | 'mechanical' | 'cyclic_creep' | 'environmental' | 'electrical';
+  domain: 'thermal' | 'mechanical' | 'impact' | 'cyclic_creep' | 'environmental' | 'electrical';
   stressorName: string;
   stressorSymbol: string;
   stressorUnit: string;
@@ -247,7 +322,13 @@ export interface CoupledEnvelopePoint {
 }
 
 export interface CoupledPairResult {
-  id: 'heat_load' | 'shock_stress' | 'radiation_fracture' | 'heat_dielectric';
+  id:
+    | 'heat_load'
+    | 'shock_stress'
+    | 'radiation_fracture'
+    | 'heat_dielectric'
+    | 'impact_temp_energy'
+    | 'impact_repeat_energy';
   title: string;
   subtitle: string;
   xLabel: string;
@@ -298,7 +379,7 @@ export const PROPERTY_DEFINITIONS: PropertyDefinition[] = [
     canonicalUnit: 'K',
     category: 'thermal',
     description: 'Solidus melting point, crystallization onset, or thermal decomposition ceiling.',
-    validBounds: [300, 5000],
+    validBounds: [200, 5000],
     defaultAssumedByClass: {
       austenitic_steel: { value: 1673, min: 1640, max: 1700, note: 'Assumed 300-series austenitic steel solidus.' },
       refractory_metal: { value: 3000, min: 2600, max: 3500, note: 'Assumed BCC refractory metal melting range.' },
@@ -307,6 +388,8 @@ export const PROPERTY_DEFINITIONS: PropertyDefinition[] = [
       metallic_glass: { value: 850, min: 700, max: 1050, note: 'Assumed glass crystallization ceiling T_x.' },
       polymer_composite: { value: 590, min: 520, max: 660, note: 'Assumed high-temp thermoset/PEEK matrix decomposition.' },
       dielectric_ceramic: { value: 2400, min: 2050, max: 2800, note: 'Assumed nitride/alumina ceramic sublimation/melting ceiling.' },
+      elastomer: { value: 510, min: 450, max: 580, note: 'Assumed elastomer thermal decomposition onset.' },
+      polymer_foam: { value: 470, min: 410, max: 530, note: 'Assumed polyurethane/EVA foam decomposition ceiling.' },
       general_structural: { value: 1500, min: 1200, max: 1800, note: 'Assumed generic structural alloy melting range.' },
     },
   },
@@ -317,7 +400,7 @@ export const PROPERTY_DEFINITIONS: PropertyDefinition[] = [
     canonicalUnit: 'K',
     category: 'thermal',
     description: 'Maximum continuous operating temperature prior to severe softening, oxidation, or phase instability.',
-    validBounds: [250, 4500],
+    validBounds: [150, 4500],
     defaultAssumedByClass: {
       austenitic_steel: { value: 1120, min: 1050, max: 1170, note: 'Assumed continuous oxidation/scaling ceiling.' },
       refractory_metal: { value: 2200, min: 1800, max: 2500, note: 'Assumed inert/vacuum refractory ceiling.' },
@@ -326,7 +409,30 @@ export const PROPERTY_DEFINITIONS: PropertyDefinition[] = [
       metallic_glass: { value: 620, min: 540, max: 700, note: 'Assumed safe margin below glass transition T_g.' },
       polymer_composite: { value: 450, min: 400, max: 510, note: 'Assumed matrix glass-transition T_g ceiling.' },
       dielectric_ceramic: { value: 1300, min: 1050, max: 1550, note: 'Assumed electrical-insulation thermal ceiling.' },
+      elastomer: { value: 393, min: 355, max: 435, note: 'Assumed elastomer continuous heat-aging limit (120 °C).' },
+      polymer_foam: { value: 363, min: 340, max: 390, note: 'Assumed cellular impact foam thermal softening limit (90 °C).' },
       general_structural: { value: 1000, min: 800, max: 1200, note: 'Assumed ~0.67 T_m service ceiling.' },
+    },
+  },
+  {
+    key: 'glass_transition_temp',
+    label: 'Glass Transition Temp',
+    symbol: 'T_g',
+    canonicalUnit: 'K',
+    category: 'impact',
+    description: 'Viscoelastic glass-to-rubber transition temperature below which elastomers and foams stiffen and lose impact compliance.',
+    validBounds: [100, 900],
+    defaultAssumedByClass: {
+      austenitic_steel: { value: 100, min: 100, max: 100, note: 'Not applicable — crystalline metal.' },
+      refractory_metal: { value: 100, min: 100, max: 100, note: 'Not applicable — crystalline metal.' },
+      titanium_alloy: { value: 100, min: 100, max: 100, note: 'Not applicable — crystalline metal.' },
+      ceramic_composite: { value: 100, min: 100, max: 100, note: 'Not applicable — crystalline ceramic composite.' },
+      metallic_glass: { value: 680, min: 620, max: 740, note: 'Assumed metallic glass T_g.' },
+      polymer_composite: { value: 430, min: 380, max: 480, note: 'Assumed thermoset epoxy/PEEK matrix T_g.' },
+      dielectric_ceramic: { value: 100, min: 100, max: 100, note: 'Not applicable — sintered crystalline ceramic.' },
+      elastomer: { value: 225, min: 200, max: 250, note: 'Assumed elastomer cold stiffening T_g (−48 °C).' },
+      polymer_foam: { value: 245, min: 220, max: 268, note: 'Assumed viscoelastic PU/EVA impact foam T_g (−28 °C).' },
+      general_structural: { value: 100, min: 100, max: 100, note: 'Not applicable — structural metal.' },
     },
   },
   {
@@ -336,7 +442,7 @@ export const PROPERTY_DEFINITIONS: PropertyDefinition[] = [
     canonicalUnit: 'kg/m³',
     category: 'mechanical',
     description: 'Bulk mass density at reference ambient conditions.',
-    validBounds: [500, 23000],
+    validBounds: [10, 23000],
     defaultAssumedByClass: {
       austenitic_steel: { value: 8000, min: 7900, max: 8100, note: 'Assumed austenitic stainless steel density.' },
       refractory_metal: { value: 16500, min: 10200, max: 19300, note: 'Assumed refractory metal density band.' },
@@ -345,17 +451,19 @@ export const PROPERTY_DEFINITIONS: PropertyDefinition[] = [
       metallic_glass: { value: 6500, min: 5800, max: 7400, note: 'Assumed Zr-based bulk metallic glass density.' },
       polymer_composite: { value: 1600, min: 1450, max: 1850, note: 'Assumed CFRP laminate bulk density.' },
       dielectric_ceramic: { value: 3300, min: 3000, max: 4000, note: 'Assumed technical nitride/oxide ceramic density.' },
+      elastomer: { value: 1150, min: 950, max: 1350, note: 'Assumed solid polyurethane/silicone elastomer density.' },
+      polymer_foam: { value: 160, min: 60, max: 320, note: 'Assumed medium-density closed/microcellular impact foam.' },
       general_structural: { value: 7200, min: 5000, max: 9000, note: 'Assumed general structural alloy density.' },
     },
   },
   {
     key: 'youngs_modulus',
-    label: "Young's Modulus",
+    label: "Young's / Flexural Modulus",
     symbol: 'E',
     canonicalUnit: 'GPa',
     category: 'mechanical',
-    description: 'Elastic tensile stiffness modulus.',
-    validBounds: [1, 1200],
+    description: 'Elastic tensile, compressive, or flexural stiffness modulus (converted to GPa; e.g. 4.78 MPa = 0.00478 GPa).',
+    validBounds: [0.00001, 1200],
     defaultAssumedByClass: {
       austenitic_steel: { value: 193, min: 185, max: 205, note: 'Assumed austenitic steel elastic modulus.' },
       refractory_metal: { value: 360, min: 300, max: 420, note: 'Assumed refractory BCC elastic modulus.' },
@@ -364,6 +472,8 @@ export const PROPERTY_DEFINITIONS: PropertyDefinition[] = [
       metallic_glass: { value: 95, min: 80, max: 115, note: 'Assumed amorphous alloy elastic modulus.' },
       polymer_composite: { value: 68, min: 48, max: 95, note: 'Assumed quasi-isotropic CFRP elastic modulus.' },
       dielectric_ceramic: { value: 320, min: 270, max: 380, note: 'Assumed technical ceramic stiffness.' },
+      elastomer: { value: 0.015, min: 0.003, max: 0.05, note: 'Assumed elastomer elastic modulus (15 MPa).' },
+      polymer_foam: { value: 0.006, min: 0.001, max: 0.025, note: 'Assumed cellular impact foam modulus (6 MPa).' },
       general_structural: { value: 200, min: 140, max: 260, note: 'Assumed generic structural modulus.' },
     },
   },
@@ -374,7 +484,7 @@ export const PROPERTY_DEFINITIONS: PropertyDefinition[] = [
     canonicalUnit: '—',
     category: 'mechanical',
     description: 'Lateral-to-axial elastic strain ratio.',
-    validBounds: [0.05, 0.49],
+    validBounds: [0.0, 0.499],
     defaultAssumedByClass: {
       austenitic_steel: { value: 0.30, min: 0.27, max: 0.32, note: 'Assumed metallic Poisson ratio.' },
       refractory_metal: { value: 0.28, min: 0.26, max: 0.31, note: 'Assumed BCC metal Poisson ratio.' },
@@ -383,6 +493,8 @@ export const PROPERTY_DEFINITIONS: PropertyDefinition[] = [
       metallic_glass: { value: 0.36, min: 0.33, max: 0.39, note: 'Assumed metallic glass Poisson ratio.' },
       polymer_composite: { value: 0.31, min: 0.25, max: 0.36, note: 'Assumed quasi-isotropic laminate Poisson ratio.' },
       dielectric_ceramic: { value: 0.24, min: 0.20, max: 0.28, note: 'Assumed AlN/alumina ceramic Poisson ratio.' },
+      elastomer: { value: 0.48, min: 0.45, max: 0.495, note: 'Assumed nearly incompressible elastomer Poisson ratio.' },
+      polymer_foam: { value: 0.18, min: 0.05, max: 0.32, note: 'Assumed compressible cellular foam Poisson ratio.' },
       general_structural: { value: 0.30, min: 0.25, max: 0.35, note: 'Assumed generic isotropic Poisson ratio.' },
     },
   },
@@ -392,8 +504,8 @@ export const PROPERTY_DEFINITIONS: PropertyDefinition[] = [
     symbol: 'σ_y',
     canonicalUnit: 'MPa',
     category: 'mechanical',
-    description: '0.2% offset tensile yield stress (or flexural/matrix onset for ceramics and composites).',
-    validBounds: [10, 6000],
+    description: '0.2% offset tensile yield stress (or flexural/matrix onset for ceramics, elastomers, and foams).',
+    validBounds: [0.01, 6000],
     defaultAssumedByClass: {
       austenitic_steel: { value: 290, min: 240, max: 340, note: 'Assumed annealed 316-class yield strength.' },
       refractory_metal: { value: 650, min: 500, max: 850, note: 'Assumed wrought refractory yield strength.' },
@@ -402,6 +514,8 @@ export const PROPERTY_DEFINITIONS: PropertyDefinition[] = [
       metallic_glass: { value: 1700, min: 1400, max: 2000, note: 'Assumed BMG elastic limit stress.' },
       polymer_composite: { value: 620, min: 450, max: 820, note: 'Assumed quasi-isotropic composite strength.' },
       dielectric_ceramic: { value: 340, min: 250, max: 440, note: 'Assumed flexural fracture strength for sintered ceramic.' },
+      elastomer: { value: 6.0, min: 2.5, max: 14.0, note: 'Assumed elastomer elastic/tear onset stress.' },
+      polymer_foam: { value: 0.75, min: 0.25, max: 2.0, note: 'Assumed cellular foam tensile/flexural yield stress.' },
       general_structural: { value: 400, min: 250, max: 600, note: 'Assumed mid-strength structural alloy.' },
     },
   },
@@ -411,8 +525,8 @@ export const PROPERTY_DEFINITIONS: PropertyDefinition[] = [
     symbol: 'σ_uts',
     canonicalUnit: 'MPa',
     category: 'mechanical',
-    description: 'Peak engineering tensile strength before necking or fracture.',
-    validBounds: [20, 7000],
+    description: 'Peak engineering tensile strength before necking, tearing, or fracture.',
+    validBounds: [0.02, 7000],
     defaultAssumedByClass: {
       austenitic_steel: { value: 580, min: 515, max: 650, note: 'Assumed austenitic stainless UTS.' },
       refractory_metal: { value: 850, min: 680, max: 1050, note: 'Assumed refractory alloy UTS.' },
@@ -421,6 +535,8 @@ export const PROPERTY_DEFINITIONS: PropertyDefinition[] = [
       metallic_glass: { value: 1850, min: 1500, max: 2150, note: 'Assumed BMG tensile strength.' },
       polymer_composite: { value: 680, min: 500, max: 900, note: 'Assumed laminate ultimate tensile strength.' },
       dielectric_ceramic: { value: 350, min: 260, max: 460, note: 'Assumed ceramic tensile/flexural limit.' },
+      elastomer: { value: 18.0, min: 8.0, max: 35.0, note: 'Assumed polyurethane/rubber ultimate tensile strength.' },
+      polymer_foam: { value: 1.4, min: 0.5, max: 3.5, note: 'Assumed structural impact foam ultimate tensile strength.' },
       general_structural: { value: 550, min: 380, max: 750, note: 'Assumed general alloy UTS.' },
     },
   },
@@ -431,7 +547,7 @@ export const PROPERTY_DEFINITIONS: PropertyDefinition[] = [
     canonicalUnit: 'MPa·√m',
     category: 'mechanical',
     description: 'Mode-I critical stress intensity factor for unstable crack propagation.',
-    validBounds: [0.5, 400],
+    validBounds: [0.01, 400],
     defaultAssumedByClass: {
       austenitic_steel: { value: 140, min: 110, max: 180, note: 'Assumed ductile austenitic fracture toughness.' },
       refractory_metal: { value: 10, min: 6, max: 16, note: 'Assumed low-temperature BCC refractory toughness.' },
@@ -440,7 +556,72 @@ export const PROPERTY_DEFINITIONS: PropertyDefinition[] = [
       metallic_glass: { value: 38, min: 18, max: 65, note: 'Assumed Zr-BMG toughness band (process sensitive).' },
       polymer_composite: { value: 28, min: 16, max: 42, note: 'Assumed laminate translaminar toughness.' },
       dielectric_ceramic: { value: 3.6, min: 2.5, max: 5.0, note: 'Assumed sintered nitride/oxide ceramic K_Ic.' },
+      elastomer: { value: 0.8, min: 0.3, max: 1.8, note: 'Assumed elastomer effective tear/fracture toughness.' },
+      polymer_foam: { value: 0.15, min: 0.06, max: 0.35, note: 'Assumed cellular foam mode-I crack toughness.' },
       general_structural: { value: 45, min: 25, max: 75, note: 'Assumed generic metallic K_Ic range.' },
+    },
+  },
+  {
+    key: 'plateau_stress',
+    label: 'Compressive Plateau / Crush Stress',
+    symbol: 'σ_pl',
+    canonicalUnit: 'MPa',
+    category: 'impact',
+    description: 'Gibson-Ashby cellular collapse plateau stress (or elastomer compressive energy-dissipation stress at 25–50% deflection).',
+    validBounds: [0.005, 50],
+    defaultAssumedByClass: {
+      austenitic_steel: { value: 290, min: 240, max: 340, note: 'Not a cellular cushion material.' },
+      refractory_metal: { value: 650, min: 500, max: 850, note: 'Not a cellular cushion material.' },
+      titanium_alloy: { value: 880, min: 825, max: 940, note: 'Not a cellular cushion material.' },
+      ceramic_composite: { value: 520, min: 340, max: 720, note: 'Not a cellular cushion material.' },
+      metallic_glass: { value: 1700, min: 1400, max: 2000, note: 'Not a cellular cushion material.' },
+      polymer_composite: { value: 45, min: 25, max: 70, note: 'Not an elastomeric impact cushion.' },
+      dielectric_ceramic: { value: 340, min: 250, max: 440, note: 'Not a cellular cushion material.' },
+      elastomer: { value: 2.4, min: 1.0, max: 5.0, note: 'Assumed impact-grade elastomer compressive plateau stress.' },
+      polymer_foam: { value: 0.55, min: 0.25, max: 1.1, note: 'Assumed protective impact foam plateau crush stress (550 kPa).' },
+      general_structural: { value: 400, min: 250, max: 600, note: 'Not a cellular cushion material.' },
+    },
+  },
+  {
+    key: 'densification_strain',
+    label: 'Densification / Lock-Up Strain',
+    symbol: 'ε_D',
+    canonicalUnit: '—',
+    category: 'impact',
+    description: 'Fractional compressive strain (0–0.95) at which foam cells collapse fully or elastomer bottoms out and transmitted G-load spikes.',
+    validBounds: [0.1, 0.95],
+    defaultAssumedByClass: {
+      austenitic_steel: { value: 0.2, min: 0.15, max: 0.25, note: 'Not a cellular cushion material.' },
+      refractory_metal: { value: 0.15, min: 0.1, max: 0.2, note: 'Not a cellular cushion material.' },
+      titanium_alloy: { value: 0.15, min: 0.1, max: 0.2, note: 'Not a cellular cushion material.' },
+      ceramic_composite: { value: 0.1, min: 0.05, max: 0.15, note: 'Not a cellular cushion material.' },
+      metallic_glass: { value: 0.1, min: 0.05, max: 0.15, note: 'Not a cellular cushion material.' },
+      polymer_composite: { value: 0.2, min: 0.15, max: 0.25, note: 'Not a cellular cushion material.' },
+      dielectric_ceramic: { value: 0.1, min: 0.05, max: 0.15, note: 'Not a cellular cushion material.' },
+      elastomer: { value: 0.45, min: 0.35, max: 0.55, note: 'Assumed elastomer effective compression stroke before lock-up.' },
+      polymer_foam: { value: 0.72, min: 0.62, max: 0.80, note: 'Assumed Gibson-Ashby foam densification strain (72%).' },
+      general_structural: { value: 0.2, min: 0.15, max: 0.25, note: 'Not a cellular cushion material.' },
+    },
+  },
+  {
+    key: 'compression_set',
+    label: 'Permanent Compression Set',
+    symbol: 'CS',
+    canonicalUnit: '%',
+    category: 'impact',
+    description: 'Permanent residual thickness loss (%) after standardized compression/impact (ASTM D3574 / D395); governs repeat-hit degradation.',
+    validBounds: [0.5, 95],
+    defaultAssumedByClass: {
+      austenitic_steel: { value: 50, min: 40, max: 60, note: 'Not applicable — plastic metal.' },
+      refractory_metal: { value: 50, min: 40, max: 60, note: 'Not applicable — rigid metal.' },
+      titanium_alloy: { value: 50, min: 40, max: 60, note: 'Not applicable — rigid metal.' },
+      ceramic_composite: { value: 80, min: 60, max: 95, note: 'Not applicable — brittle ceramic.' },
+      metallic_glass: { value: 50, min: 40, max: 60, note: 'Not applicable — rigid metallic glass.' },
+      polymer_composite: { value: 40, min: 25, max: 60, note: 'Not applicable — rigid composite.' },
+      dielectric_ceramic: { value: 80, min: 60, max: 95, note: 'Not applicable — brittle ceramic.' },
+      elastomer: { value: 8.0, min: 4.0, max: 15.0, note: 'Assumed vulcanized/TPU elastomer ASTM D395 compression set.' },
+      polymer_foam: { value: 14.0, min: 7.0, max: 28.0, note: 'Assumed recoverable impact foam ASTM D3574 compression set.' },
+      general_structural: { value: 50, min: 40, max: 60, note: 'Not applicable — rigid structural metal.' },
     },
   },
   {
@@ -450,7 +631,7 @@ export const PROPERTY_DEFINITIONS: PropertyDefinition[] = [
     canonicalUnit: 'W/(m·K)',
     category: 'thermal',
     description: 'Steady-state heat conduction coefficient.',
-    validBounds: [0.1, 600],
+    validBounds: [0.01, 600],
     defaultAssumedByClass: {
       austenitic_steel: { value: 16.3, min: 14.5, max: 18.5, note: 'Assumed 316L ambient-to-mid thermal conductivity.' },
       refractory_metal: { value: 150, min: 120, max: 175, note: 'Assumed refractory metal thermal conductivity.' },
@@ -459,6 +640,8 @@ export const PROPERTY_DEFINITIONS: PropertyDefinition[] = [
       metallic_glass: { value: 6.5, min: 4.5, max: 9.0, note: 'Assumed disordered amorphous alloy conductivity.' },
       polymer_composite: { value: 5.0, min: 1.5, max: 12.0, note: 'Assumed through-plane/in-plane CFRP conductivity.' },
       dielectric_ceramic: { value: 160, min: 90, max: 220, note: 'Assumed AlN/Si3N4 high-k electronic ceramic.' },
+      elastomer: { value: 0.22, min: 0.14, max: 0.35, note: 'Assumed elastomer thermal conductivity.' },
+      polymer_foam: { value: 0.045, min: 0.025, max: 0.08, note: 'Assumed insulating cellular foam thermal conductivity.' },
       general_structural: { value: 30, min: 15, max: 55, note: 'Assumed structural alloy thermal conductivity.' },
     },
   },
@@ -469,7 +652,7 @@ export const PROPERTY_DEFINITIONS: PropertyDefinition[] = [
     canonicalUnit: '10⁻⁶/K',
     category: 'thermal',
     description: 'Linear thermal expansion coefficient (CTE).',
-    validBounds: [0.1, 80],
+    validBounds: [0.1, 400],
     defaultAssumedByClass: {
       austenitic_steel: { value: 16.0, min: 15.0, max: 17.5, note: 'Assumed austenitic steel CTE.' },
       refractory_metal: { value: 4.8, min: 4.2, max: 5.5, note: 'Assumed refractory metal low CTE.' },
@@ -478,6 +661,8 @@ export const PROPERTY_DEFINITIONS: PropertyDefinition[] = [
       metallic_glass: { value: 9.5, min: 8.0, max: 11.5, note: 'Assumed Zr-BMG thermal expansion.' },
       polymer_composite: { value: 2.5, min: 0.8, max: 5.0, note: 'Assumed quasi-isotropic CFRP CTE.' },
       dielectric_ceramic: { value: 4.6, min: 3.8, max: 5.5, note: 'Assumed AlN ceramic CTE.' },
+      elastomer: { value: 160, min: 110, max: 240, note: 'Assumed rubbery elastomer CTE.' },
+      polymer_foam: { value: 85, min: 50, max: 140, note: 'Assumed cellular polymer foam CTE.' },
       general_structural: { value: 12.0, min: 9.0, max: 15.0, note: 'Assumed generic metallic CTE.' },
     },
   },
@@ -488,7 +673,7 @@ export const PROPERTY_DEFINITIONS: PropertyDefinition[] = [
     canonicalUnit: 'MPa',
     category: 'fatigue_creep',
     description: 'Fully reversed (R = -1) cyclic stress amplitude at 10⁷ cycles.',
-    validBounds: [10, 2500],
+    validBounds: [0.05, 2500],
     defaultAssumedByClass: {
       austenitic_steel: { value: 240, min: 200, max: 280, note: 'Assumed ~0.41 UTS stainless endurance strength.' },
       refractory_metal: { value: 340, min: 260, max: 420, note: 'Assumed wrought refractory fatigue strength.' },
@@ -497,6 +682,8 @@ export const PROPERTY_DEFINITIONS: PropertyDefinition[] = [
       metallic_glass: { value: 420, min: 260, max: 620, note: 'Assumed BMG fatigue band (highly flaw-sensitive).' },
       polymer_composite: { value: 280, min: 190, max: 380, note: 'Assumed laminate 10⁷-cycle endurance band.' },
       dielectric_ceramic: { value: 160, min: 100, max: 220, note: 'Assumed ceramic cyclic stress threshold.' },
+      elastomer: { value: 3.2, min: 1.5, max: 6.5, note: 'Assumed elastomer cyclic tear/flex endurance strength.' },
+      polymer_foam: { value: 0.35, min: 0.12, max: 0.85, note: 'Assumed cellular foam cyclic compression fatigue limit.' },
       general_structural: { value: 220, min: 150, max: 300, note: 'Assumed 0.40 UTS structural endurance limit.' },
     },
   },
@@ -516,6 +703,8 @@ export const PROPERTY_DEFINITIONS: PropertyDefinition[] = [
       metallic_glass: { value: -0.11, min: -0.15, max: -0.08, note: 'Assumed amorphous alloy S-N exponent.' },
       polymer_composite: { value: -0.075, min: -0.11, max: -0.05, note: 'Assumed CFRP S-N slope.' },
       dielectric_ceramic: { value: -0.055, min: -0.085, max: -0.035, note: 'Assumed brittle ceramic fatigue slope.' },
+      elastomer: { value: -0.10, min: -0.14, max: -0.07, note: 'Assumed elastomer cyclic fatigue S-N slope.' },
+      polymer_foam: { value: -0.095, min: -0.135, max: -0.065, note: 'Assumed cellular foam cyclic fatigue slope.' },
       general_structural: { value: -0.09, min: -0.12, max: -0.065, note: 'Assumed generic metallic Basquin exponent.' },
     },
   },
@@ -526,7 +715,7 @@ export const PROPERTY_DEFINITIONS: PropertyDefinition[] = [
     canonicalUnit: 'kJ/mol',
     category: 'fatigue_creep',
     description: 'Thermal activation barrier for steady-state dislocation/diffusional creep.',
-    validBounds: [60, 900],
+    validBounds: [40, 900],
     defaultAssumedByClass: {
       austenitic_steel: { value: 285, min: 260, max: 310, note: 'Assumed Fe-Cr-Ni lattice self-diffusion Q_c.' },
       refractory_metal: { value: 520, min: 470, max: 570, note: 'Assumed refractory metal creep activation energy.' },
@@ -535,6 +724,8 @@ export const PROPERTY_DEFINITIONS: PropertyDefinition[] = [
       metallic_glass: { value: 180, min: 140, max: 230, note: 'Assumed homogeneous flow activation near T_g.' },
       polymer_composite: { value: 110, min: 80, max: 145, note: 'Assumed viscoelastic polymer matrix creep Q_c.' },
       dielectric_ceramic: { value: 480, min: 380, max: 580, note: 'Assumed grain-boundary ceramic creep Q_c.' },
+      elastomer: { value: 75, min: 55, max: 100, note: 'Assumed viscoelastic elastomer relaxation Q_c.' },
+      polymer_foam: { value: 70, min: 50, max: 95, note: 'Assumed cellular polymer creep activation energy.' },
       general_structural: { value: 270, min: 220, max: 330, note: 'Assumed generic alloy creep Q_c.' },
     },
   },
@@ -554,6 +745,8 @@ export const PROPERTY_DEFINITIONS: PropertyDefinition[] = [
       metallic_glass: { value: 2.2, min: 1.4, max: 3.2, note: 'Assumed viscous-to-non-Newtonian flow exponent.' },
       polymer_composite: { value: 2.5, min: 1.6, max: 3.6, note: 'Assumed viscoelastic matrix creep exponent.' },
       dielectric_ceramic: { value: 3.0, min: 2.0, max: 4.2, note: 'Assumed diffusional ceramic creep exponent.' },
+      elastomer: { value: 1.8, min: 1.2, max: 2.6, note: 'Assumed viscoelastic elastomer flow exponent.' },
+      polymer_foam: { value: 2.0, min: 1.3, max: 3.0, note: 'Assumed cellular wall viscoelastic creep exponent.' },
       general_structural: { value: 5.0, min: 3.8, max: 6.5, note: 'Assumed climb-controlled creep exponent.' },
     },
   },
@@ -573,6 +766,8 @@ export const PROPERTY_DEFINITIONS: PropertyDefinition[] = [
       metallic_glass: { value: 2.5e-2, min: 4.0e-3, max: 1.5e-1, note: 'Assumed near-T_g viscous flow prefactor.' },
       polymer_composite: { value: 1.2e-2, min: 2.0e-3, max: 8.0e-2, note: 'Assumed polymer creep kinetic prefactor.' },
       dielectric_ceramic: { value: 2.0e-6, min: 4.0e-7, max: 1.0e-5, note: 'Assumed refractory dielectric creep prefactor.' },
+      elastomer: { value: 2.0e-2, min: 4.0e-3, max: 1.0e-1, note: 'Assumed elastomer viscoelastic creep prefactor.' },
+      polymer_foam: { value: 4.0e-2, min: 8.0e-3, max: 2.0e-1, note: 'Assumed cellular foam creep kinetic prefactor.' },
       general_structural: { value: 1.0e-5, min: 2.0e-6, max: 5.0e-5, note: 'Assumed generic structural Norton prefactor.' },
     },
   },
@@ -583,7 +778,7 @@ export const PROPERTY_DEFINITIONS: PropertyDefinition[] = [
     canonicalUnit: 'dpa',
     category: 'environmental',
     description: 'Displacement-per-atom dose threshold for severe void swelling (>5%) or embrittlement.',
-    validBounds: [0.1, 200],
+    validBounds: [0.01, 200],
     defaultAssumedByClass: {
       austenitic_steel: { value: 15, min: 10, max: 22, note: 'Assumed austenitic stainless swelling onset dose.' },
       refractory_metal: { value: 5.0, min: 3.0, max: 8.0, note: 'Assumed BCC tungsten irradiation hardening limit.' },
@@ -592,6 +787,8 @@ export const PROPERTY_DEFINITIONS: PropertyDefinition[] = [
       metallic_glass: { value: 3.5, min: 1.5, max: 7.5, note: 'Assumed irradiation-induced crystallization range.' },
       polymer_composite: { value: 0.4, min: 0.1, max: 1.0, note: 'Assumed organic radiolysis/scission low dpa threshold.' },
       dielectric_ceramic: { value: 8.0, min: 3.0, max: 15.0, note: 'Assumed ceramic amorphization/swelling dose.' },
+      elastomer: { value: 0.1, min: 0.03, max: 0.25, note: 'Assumed organic elastomer chain-scission radiolysis ceiling.' },
+      polymer_foam: { value: 0.1, min: 0.03, max: 0.25, note: 'Assumed organic polymer foam radiolysis ceiling.' },
       general_structural: { value: 8.0, min: 3.0, max: 15.0, note: 'Assumed generic metallic dpa tolerance.' },
     },
   },
@@ -611,6 +808,8 @@ export const PROPERTY_DEFINITIONS: PropertyDefinition[] = [
       metallic_glass: { value: 0.04, min: 0.01, max: 0.15, note: 'Assumed amorphous passive film corrosion rate.' },
       polymer_composite: { value: 0.03, min: 0.01, max: 0.10, note: 'Assumed moisture/hydrolytic surface degradation rate.' },
       dielectric_ceramic: { value: 0.005, min: 0.001, max: 0.02, note: 'Assumed chemically inert technical ceramic rate.' },
+      elastomer: { value: 0.04, min: 0.01, max: 0.12, note: 'Assumed hydrolytic/ozone elastomer surface degradation rate.' },
+      polymer_foam: { value: 0.06, min: 0.02, max: 0.18, note: 'Assumed moisture/chemical degradation rate in cellular polymer.' },
       general_structural: { value: 0.15, min: 0.05, max: 0.40, note: 'Assumed unvalidated structural corrosion rate.' },
     },
   },
@@ -621,7 +820,7 @@ export const PROPERTY_DEFINITIONS: PropertyDefinition[] = [
     canonicalUnit: 'MPa',
     category: 'mechanical',
     description: 'Matrix-dominated shear delamination limit for layered composites and coatings.',
-    validBounds: [5, 600],
+    validBounds: [0.5, 600],
     defaultAssumedByClass: {
       austenitic_steel: { value: 165, min: 140, max: 195, note: 'Isotropic metal (shear governed by 0.577·σ_y).' },
       refractory_metal: { value: 380, min: 300, max: 460, note: 'Isotropic refractory metal shear estimate.' },
@@ -630,6 +829,8 @@ export const PROPERTY_DEFINITIONS: PropertyDefinition[] = [
       metallic_glass: { value: 900, min: 750, max: 1050, note: 'Monolithic amorphous alloy (non-laminated).' },
       polymer_composite: { value: 65, min: 42, max: 88, note: 'Assumed epoxy/PEEK CFRP short-beam shear strength.' },
       dielectric_ceramic: { value: 95, min: 60, max: 135, note: 'Assumed metallized ceramic interface shear bond.' },
+      elastomer: { value: 3.5, min: 1.5, max: 7.0, note: 'Non-laminated monolithic elastomer.' },
+      polymer_foam: { value: 0.5, min: 0.2, max: 1.2, note: 'Non-laminated cellular foam.' },
       general_structural: { value: 120, min: 80, max: 180, note: 'Assumed structural interface shear strength.' },
     },
   },
@@ -649,6 +850,8 @@ export const PROPERTY_DEFINITIONS: PropertyDefinition[] = [
       metallic_glass: { value: 5.0e-6, min: 1.0e-6, max: 2.0e-5, note: 'Assumed low-temp Zr-oxide parabolic rate.' },
       polymer_composite: { value: 4.0e-4, min: 1.0e-4, max: 1.5e-3, note: 'Assumed polymer char/oxidative erosion constant.' },
       dielectric_ceramic: { value: 1.0e-7, min: 2.0e-8, max: 5.0e-7, note: 'Assumed oxide/nitride passive surface stability.' },
+      elastomer: { value: 1.0e-3, min: 2.0e-4, max: 4.0e-3, note: 'Not applicable — organic elastomer decomposes before refractory oxidation.' },
+      polymer_foam: { value: 1.0e-3, min: 2.0e-4, max: 4.0e-3, note: 'Not applicable — cellular polymer decomposes before refractory oxidation.' },
       general_structural: { value: 1.0e-5, min: 2.0e-6, max: 5.0e-5, note: 'Assumed generic alloy oxidation constant.' },
     },
   },
@@ -668,6 +871,8 @@ export const PROPERTY_DEFINITIONS: PropertyDefinition[] = [
       metallic_glass: { value: 0.5, min: 0.5, max: 0.5, note: 'Not applicable — electrically conductive amorphous metal.' },
       polymer_composite: { value: 22, min: 12, max: 36, note: 'Assumed glass-fiber/polymer dielectric strength.' },
       dielectric_ceramic: { value: 18, min: 13, max: 24, note: 'Assumed sintered AlN / Al2O3 1-mm breakdown strength.' },
+      elastomer: { value: 18, min: 12, max: 26, note: 'Assumed silicone/EPDM elastomer dielectric breakdown.' },
+      polymer_foam: { value: 3.5, min: 1.5, max: 6.5, note: 'Air-filled cellular foam (low breakdown strength).' },
       general_structural: { value: 0.5, min: 0.5, max: 0.5, note: 'Conductive structural metal.' },
     },
   },
@@ -696,6 +901,9 @@ export function createEmptyPropertyMap(): MaterialPropertyMap {
       sourceSentence: null,
       assumptionNote: null,
       sourceVerified: false,
+      verificationStatus: undefined,
+      verificationNote: null,
+      rangeWarning: null,
     };
   }
   return map;

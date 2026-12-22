@@ -141,6 +141,7 @@ export default function App() {
         {state.activeTab === 'simulate' && (
           <StageSimulate
             materialName={state.materialName}
+            materialClass={state.materialClass}
             screening={screening}
             simulations={simulations}
             coupledPairs={coupledPairs}

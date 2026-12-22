@@ -1,5 +1,9 @@
 import {
   classifyUtilization,
+  computeColdImpactRetention,
+  computeHotImpactRetention,
+  computeImpactEnergyBase,
+  computeRepeatHitCapacityAtN,
   evaluateModeLimitNumeric,
   evaluateModePoint,
   extractNominalValues,
@@ -65,8 +69,10 @@ export function formatEngineeringValue(val: number, unit?: string): string {
     formatted = val.toFixed(1);
   } else if (abs >= 10) {
     formatted = val.toFixed(2);
-  } else if (abs >= 0.005) {
+  } else if (abs >= 0.05) {
     formatted = val.toFixed(3);
+  } else if (abs >= 0.001) {
+    formatted = Number(val.toPrecision(3)).toString();
   } else {
     formatted = val.toExponential(2);
   }
@@ -471,8 +477,12 @@ export function runCoupledPairAnalysis(
   );
   const pairs: CoupledPairResult[] = [];
 
-  // 1. Heat + Mechanical Load
-  if (includedSet.has('yield_fracture') || includedSet.has('overheating') || includedSet.has('creep')) {
+  // 1. Heat + Mechanical Load (for structural/thermal modes; skip when pure cellular impact padding)
+  if (
+    includedSet.has('yield_fracture') ||
+    includedSet.has('creep') ||
+    (includedSet.has('overheating') && !includedSet.has('impact_energy'))
+  ) {
     const required: MaterialPropertyKey[] = ['melting_point', 'yield_strength'];
     const missing = required.filter((k) => props[k].status === 'missing' || props[k].value === null);
     const creepAvailable =
@@ -797,6 +807,177 @@ export function runCoupledPairAnalysis(
         envelope,
         coupledUtilizationAtService: util,
         coupledSafetyMarginPct: opLimit > 0 ? ((opLimit - service.appliedStressMPa) / opLimit) * 100 : -100,
+        limitAtOperatingX: opLimit,
+        status: classifyUtilization(util, inactive),
+      });
+    }
+  }
+
+  // 5. Coupled Temperature × Impact Energy Envelope (Cold Tg stiffening + Hot T_max softening)
+  if (includedSet.has('impact_thermal_window') || includedSet.has('impact_energy')) {
+    const required: MaterialPropertyKey[] = [
+      'plateau_stress',
+      'densification_strain',
+      'glass_transition_temp',
+      'max_service_temp',
+    ];
+    const missing = required.filter((k) => props[k].status === 'missing' || props[k].value === null);
+    const usesAssumed = required.some((k) => props[k].status === 'assumed');
+    const meta: CoupledMeta = {
+      id: 'impact_temp_energy',
+      title: 'Coupled Temperature × Impact Energy Window',
+      subtitle: 'Viscoelastic cold glassy stiffening (T_g) and hot softening (T_max) vs. impact energy',
+      xLabel: 'Impact Temperature',
+      xUnit: 'K',
+      yLabel: 'Allowable Impact Energy',
+      yUnit: 'J',
+      equationNote: 'E_lim(T) = 0.85·σ_pl·ε_D·V · f_cold(T − T_g) · f_hot(T / T_max)',
+    };
+
+    if (missing.length > 0) {
+      pairs.push(
+        makeUnassessablePair(
+          meta,
+          missing,
+          usesAssumed,
+          { x: service.impactTempMinK, y: service.impactEnergyJ },
+          400,
+          100,
+        ),
+      );
+    } else {
+      const spl = nominal.plateau_stress!;
+      const epsD = nominal.densification_strain!;
+      const tg = nominal.glass_transition_temp!;
+      const tmax = nominal.max_service_temp!;
+
+      const splB = getEffectiveBounds(props, 'plateau_stress')!;
+      const epsB = getEffectiveBounds(props, 'densification_strain')!;
+      const tgB = getEffectiveBounds(props, 'glass_transition_temp')!;
+      const tmaxB = getEffectiveBounds(props, 'max_service_temp')!;
+
+      const evalImpactAtT = (
+        T: number,
+        sVal: number,
+        eVal: number,
+        tgVal: number,
+        tmVal: number,
+      ): { val: number; mech: string } => {
+        const baseE = computeImpactEnergyBase(sVal, eVal, service.impactAreaCm2, service.padThicknessMm);
+        const fCold = computeColdImpactRetention(T, tgVal);
+        const fHot = computeHotImpactRetention(T, tmVal);
+        const factor = Math.min(fCold, fHot);
+        const mech =
+          fCold < 0.99 && fCold <= fHot
+            ? 'Cold glassy stiffening'
+            : fHot < 0.99
+              ? 'Hot thermal softening'
+              : 'Rubbery plateau absorption';
+        return { val: baseE * factor, mech };
+      };
+
+      const xMin = Math.max(150, Math.min(tg - 35, service.impactTempMinK - 15));
+      const xMax = Math.max(tmax + 20, service.impactTempMaxK + 15);
+      const envelope = sampleEnvelope(xMin, xMax, 40, (T) => {
+        const nomPt = evalImpactAtT(T, spl, epsD, tg, tmax);
+        const consPt = evalImpactAtT(T, splB.min, epsB.min, tgB.max, tmaxB.min);
+        const optPt = evalImpactAtT(T, splB.max, epsB.max, tgB.min, tmaxB.max);
+        return { nom: nomPt.val, cons: consPt.val, opt: optPt.val, mech: nomPt.mech };
+      });
+
+      const coldLimit = evalImpactAtT(service.impactTempMinK, spl, epsD, tg, tmax).val;
+      const hotLimit = evalImpactAtT(service.impactTempMaxK, spl, epsD, tg, tmax).val;
+      const coldGoverns = coldLimit <= hotLimit;
+      const opX = coldGoverns ? service.impactTempMinK : service.impactTempMaxK;
+      const opLimit = Math.min(coldLimit, hotLimit);
+      const inactive = service.impactEnergyJ <= 0;
+      const util = inactive ? 0 : opLimit > 0 ? service.impactEnergyJ / opLimit : 9.99;
+
+      pairs.push({
+        ...meta,
+        evaluable: true,
+        missingInputKeys: [],
+        usesAssumedInputs: usesAssumed,
+        operatingPoint: { x: opX, y: service.impactEnergyJ },
+        xMax,
+        yMax: Math.max(...envelope.map((e) => e.yOptimistic), service.impactEnergyJ * 1.3, 20),
+        envelope,
+        coupledUtilizationAtService: util,
+        coupledSafetyMarginPct: opLimit > 0 ? ((opLimit - service.impactEnergyJ) / opLimit) * 100 : -100,
+        limitAtOperatingX: opLimit,
+        status: classifyUtilization(util, inactive),
+      });
+    }
+  }
+
+  // 6. Coupled Repeat Strikes × Residual Impact Energy Capacity
+  if (includedSet.has('impact_repeat_hits')) {
+    const required: MaterialPropertyKey[] = [
+      'plateau_stress',
+      'densification_strain',
+      'compression_set',
+    ];
+    const missing = required.filter((k) => props[k].status === 'missing' || props[k].value === null);
+    const usesAssumed = required.some((k) => props[k].status === 'assumed');
+    const meta: CoupledMeta = {
+      id: 'impact_repeat_energy',
+      title: 'Coupled Repeat Strikes × Impact Energy',
+      subtitle: 'Progressive energy capacity decay across repeated same-site hits via compression set',
+      xLabel: 'Cumulative Strikes',
+      xUnit: 'hits',
+      yLabel: 'Residual Energy Capacity',
+      yUnit: 'J',
+      equationNote: 'E_lim(N) = E_1 · (1 − 0.65 · (CS/100) · (E_imp / E_1)^1.25)^(N − 1)',
+    };
+
+    if (missing.length > 0) {
+      pairs.push(
+        makeUnassessablePair(
+          meta,
+          missing,
+          usesAssumed,
+          { x: service.impactRepeatCount, y: service.impactEnergyJ },
+          20,
+          100,
+        ),
+      );
+    } else {
+      const spl = nominal.plateau_stress!;
+      const epsD = nominal.densification_strain!;
+      const cs = nominal.compression_set!;
+
+      const splB = getEffectiveBounds(props, 'plateau_stress')!;
+      const epsB = getEffectiveBounds(props, 'densification_strain')!;
+      const csB = getEffectiveBounds(props, 'compression_set')!;
+
+      const e1Nom = computeImpactEnergyBase(spl, epsD, service.impactAreaCm2, service.padThicknessMm);
+      const e1Cons = computeImpactEnergyBase(splB.min, epsB.min, service.impactAreaCm2, service.padThicknessMm);
+      const e1Opt = computeImpactEnergyBase(splB.max, epsB.max, service.impactAreaCm2, service.padThicknessMm);
+
+      const refDemand = Math.max(1, service.impactEnergyJ || e1Nom * 0.5);
+      const xMax = Math.max(15, Math.ceil(service.impactRepeatCount * 2.5));
+      const envelope = sampleEnvelope(1, xMax, 28, (hits) => ({
+        nom: computeRepeatHitCapacityAtN(e1Nom, refDemand, cs, hits),
+        cons: computeRepeatHitCapacityAtN(e1Cons, refDemand, csB.max, hits),
+        opt: computeRepeatHitCapacityAtN(e1Opt, refDemand, csB.min, hits),
+        mech: 'Multi-hit compression-set decay',
+      }));
+
+      const opLimit = computeRepeatHitCapacityAtN(e1Nom, refDemand, cs, service.impactRepeatCount);
+      const inactive = service.impactEnergyJ <= 0;
+      const util = inactive ? 0 : opLimit > 0 ? service.impactEnergyJ / opLimit : 9.99;
+
+      pairs.push({
+        ...meta,
+        evaluable: true,
+        missingInputKeys: [],
+        usesAssumedInputs: usesAssumed,
+        operatingPoint: { x: service.impactRepeatCount, y: service.impactEnergyJ },
+        xMax,
+        yMax: Math.max(...envelope.map((e) => e.yOptimistic), service.impactEnergyJ * 1.3, 20),
+        envelope,
+        coupledUtilizationAtService: util,
+        coupledSafetyMarginPct: opLimit > 0 ? ((opLimit - service.impactEnergyJ) / opLimit) * 100 : -100,
         limitAtOperatingX: opLimit,
         status: classifyUtilization(util, inactive),
       });

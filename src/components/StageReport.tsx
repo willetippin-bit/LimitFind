@@ -7,6 +7,7 @@ import {
   CoupledPairResult,
   FailureModeId,
   FailureSimulationResult,
+  isSupportedMaterialClass,
   MATERIAL_CLASS_LABELS,
   MaterialClass,
   MaterialPropertyMap,
@@ -61,17 +62,28 @@ export function StageReport({
     };
   }, [screening]);
 
-  const { extractedCount, assumedCount, missingCount } = useMemo(() => {
+  const isUnsupported = !isSupportedMaterialClass(materialClass);
+
+  const { extractedCount, verifiedCount, unverifiedCount, assumedCount, missingCount } = useMemo(() => {
     let extracted = 0;
+    let verified = 0;
     let assumed = 0;
     let missing = 0;
     for (const def of PROPERTY_DEFINITIONS) {
-      const st = properties[def.key].status;
-      if (st === 'extracted') extracted++;
-      else if (st === 'assumed') assumed++;
+      const rec = properties[def.key];
+      if (rec.status === 'extracted') {
+        extracted++;
+        if (rec.sourceVerified) verified++;
+      } else if (rec.status === 'assumed') assumed++;
       else missing++;
     }
-    return { extractedCount: extracted, assumedCount: assumed, missingCount: missing };
+    return {
+      extractedCount: extracted,
+      verifiedCount: verified,
+      unverifiedCount: extracted - verified,
+      assumedCount: assumed,
+      missingCount: missing,
+    };
   }, [properties]);
 
   const handleDownloadMarkdown = () => {
@@ -192,23 +204,40 @@ export function StageReport({
             </span>
             <span aria-hidden="true">·</span>
             <span>
-              Inputs: {extractedCount} extracted · {assumedCount} assumed · {missingCount} missing
+              Inputs: {verifiedCount} verified · {unverifiedCount} unverified · {assumedCount} assumed · {missingCount} missing
             </span>
           </div>
         </header>
 
-        {/* Upfront Limits Banner (always visible at top of speculative reports or when assumptions exist) */}
-        {(classification === 'speculative_report' || assumedCount > 0 || unassessableModes.length > 0) && (
+        {/* Upfront Limits Banner (always visible at top of speculative/unsupported reports or when assumptions/unverified items exist) */}
+        {(isUnsupported ||
+          classification === 'speculative_report' ||
+          assumedCount > 0 ||
+          unverifiedCount > 0 ||
+          unassessableModes.length > 0) && (
           <section className="p-4 bg-amber-50/70 border border-amber-200 space-y-1.5">
             <h3 className="text-xs font-semibold font-mono text-amber-900">
-              Upfront Analytical Reliability &amp; Input Limitations
+              {isUnsupported
+                ? 'Unsupported Material Class — Assessment Halted'
+                : 'Upfront Analytical Reliability & Input Limitations'}
             </h3>
             <p className="text-xs text-amber-950 leading-relaxed">
-              The computed failure bounds for <strong>{materialName}</strong> are strictly bounded by the fidelity of
-              its source inputs. Currently <strong>{assumedCount}</strong> parameter(s) use explicitly labeled assumed
-              ranges and <strong>{unassessableModes.length}</strong> selected failure mode(s) remain unassessable due
-              to missing laboratory measurements. Treat speculative predictions as preliminary screening envelopes
-              requiring coupon validation.
+              {isUnsupported ? (
+                <>
+                  <strong>{materialName}</strong> is classified as an unsupported material class. LimitState refuses to
+                  borrow composite or metal assumptions or run uncalibrated equations. Extracted properties are logged
+                  below for auditability only.
+                </>
+              ) : (
+                <>
+                  The computed failure bounds for <strong>{materialName}</strong> are strictly bounded by the fidelity
+                  of its source inputs. Currently <strong>{unverifiedCount}</strong> extracted parameter(s) are
+                  unverified against raw text, <strong>{assumedCount}</strong> parameter(s) use explicitly labeled
+                  assumed ranges, and <strong>{unassessableModes.length}</strong> selected failure mode(s) remain
+                  unassessable due to missing laboratory measurements. Treat speculative predictions as preliminary
+                  screening envelopes requiring coupon validation.
+                </>
+              )}
             </p>
           </section>
         )}
@@ -271,6 +300,20 @@ export function StageReport({
             )}
             {(service.neutronDoseDpa > 0 || includedModes.some((m) => m.modeId === 'radiation_damage')) && (
               <KpiReadout label="Radiation Dose" value={`${service.neutronDoseDpa} dpa`} sub="Fast-neutron displacement" />
+            )}
+            {(service.impactEnergyJ > 0 || useCase === 'impact_protection') && (
+              <>
+                <KpiReadout
+                  label="Impact Energy"
+                  value={`${service.impactEnergyJ} J`}
+                  sub={`${service.impactAreaCm2} cm² · ${service.padThicknessMm} mm pad`}
+                />
+                <KpiReadout
+                  label="Hot / Cold Window"
+                  value={`${service.impactTempMinK}–${service.impactTempMaxK} K`}
+                  sub={`${service.impactRepeatCount} repeat strike(s)`}
+                />
+              </>
             )}
             {(service.oxidizingAtmosphere || service.corrosiveEnvSeverity > 0) && (
               <KpiReadout
@@ -429,6 +472,7 @@ export function StageReport({
                         <PropertyStatusLabel
                           status={rec.status}
                           verified={rec.sourceVerified}
+                          verificationStatus={rec.verificationStatus}
                           sourceOrigin={rec.sourceOrigin}
                         />
                       </td>
@@ -442,7 +486,7 @@ export function StageReport({
                       </td>
                       <td className="py-2 px-2.5 text-[11px] text-slate-600 max-w-md">
                         {rec.status === 'extracted'
-                          ? `${rec.sourceFileName ? `[${rec.sourceFileName}] ` : ''}"${rec.sourceSentence}"`
+                          ? `${rec.sourceFileName ? `[${rec.sourceFileName}] ` : ''}"${rec.sourceSentence}"${rec.verificationNote ? ` — ${rec.verificationNote}` : ''}`
                           : `[ASSUMED] ${rec.assumptionNote}`}
                       </td>
                     </tr>

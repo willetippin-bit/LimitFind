@@ -15,6 +15,61 @@ import {
 
 export const GAS_CONSTANT_KJ = 8.314462618e-3; // kJ / (mol * K)
 
+/** Shared deterministic impact physics helpers (used by both full and fast-path evaluators). */
+export function computeImpactEnergyBase(
+  plateauStressMPa: number,
+  densificationStrain: number,
+  impactAreaCm2: number,
+  padThicknessMm: number,
+): number {
+  // 1 MPa = 1 J/cm³; Volume V = A_imp (cm²) * (h_pad / 10 cm); efficiency factor 0.85 for cellular knee
+  const volumeCm3 = Math.max(0.1, impactAreaCm2) * (Math.max(1, padThicknessMm) / 10);
+  return plateauStressMPa * densificationStrain * volumeCm3 * 0.85;
+}
+
+export function computeColdImpactRetention(tColdK: number, tgK: number): number {
+  if (tColdK >= tgK + 15) return 1.0;
+  const d = (tgK + 15 - tColdK) / 18;
+  return Math.max(0.15, 0.15 + 0.85 * Math.exp(-(d * d)));
+}
+
+export function computeHotImpactRetention(tHotK: number, tMaxK: number): number {
+  if (tHotK <= 295) return 1.0;
+  if (tHotK >= tMaxK) return 0.15;
+  const span = Math.max(20, tMaxK - 295);
+  const r = (tHotK - 295) / span;
+  if (r <= 0.35) return 1.0;
+  const norm = (r - 0.35) / 0.65;
+  return Math.max(0.15, 1 - 0.85 * Math.pow(norm, 1.5));
+}
+
+export function computeRepeatHitCapacityAtN(
+  e1J: number,
+  demandJ: number,
+  compressionSetPct: number,
+  hitNumber: number,
+): number {
+  if (e1J <= 0) return 0;
+  const u = Math.min(1.5, Math.max(0.05, demandJ / e1J));
+  const csFrac = Math.min(0.95, Math.max(0.005, compressionSetPct / 100));
+  const deltaHit = Math.min(0.75, Math.max(0.005, csFrac * 0.65 * Math.pow(u, 1.25)));
+  return e1J * Math.pow(1 - deltaHit, Math.max(0, hitNumber - 1));
+}
+
+export function computeRepeatHitLimit(
+  e1J: number,
+  demandJ: number,
+  compressionSetPct: number,
+): number {
+  if (demandJ <= 0) return 1000;
+  if (demandJ >= e1J) return Math.max(0.1, e1J / demandJ);
+  const u = demandJ / e1J;
+  const csFrac = Math.min(0.95, Math.max(0.005, compressionSetPct / 100));
+  const deltaHit = Math.min(0.75, Math.max(0.005, csFrac * 0.65 * Math.pow(u, 1.25)));
+  const nFail = 1 + Math.log(u) / Math.log(1 - deltaHit);
+  return Math.min(1000, Math.max(1, nFail));
+}
+
 export const FAILURE_MODE_LIBRARY: FailureModeSpec[] = [
   {
     id: 'overheating',
@@ -196,6 +251,51 @@ export const FAILURE_MODE_LIBRARY: FailureModeSpec[] = [
     methodNotes:
       'Scales 1-mm reference dielectric breakdown strength E_bd to actual insulator thickness t_wall via Weibull volume law (t^-0.25) with thermal runaway derating above 0.7·T_max.',
   },
+  {
+    id: 'impact_energy',
+    name: 'Impact Energy Absorption & Bottom-Out',
+    shortName: 'Impact Energy',
+    domain: 'impact',
+    stressorName: 'Single-Strike Impact Energy',
+    stressorSymbol: 'E_imp',
+    stressorUnit: 'J',
+    equationDisplay: 'E_fail = 0.85 · σ_pl · ε_D · (A_imp · h_pad / 10)   [1 MPa = 1 J/cm³]',
+    requiredInputs: ['plateau_stress', 'densification_strain'],
+    optionalInputs: ['youngs_modulus'],
+    validRangeSummary: 'Gibson-Ashby cellular foam or elastomeric cushion before lock-up densification strain ε_D.',
+    methodNotes:
+      'Integrates volumetric energy absorption capacity across the contact footprint A_imp and cushion thickness h_pad up to densification lock-up strain ε_D, using a 0.85 knee-efficiency factor.',
+  },
+  {
+    id: 'impact_thermal_window',
+    name: 'Hot / Cold Impact Performance Window',
+    shortName: 'Hot/Cold Impact',
+    domain: 'impact',
+    stressorName: 'Extreme-Temp Impact Energy',
+    stressorSymbol: 'E_imp(T)',
+    stressorUnit: 'J',
+    equationDisplay: 'E_fail,env = E_fail,295K · min( f_cold(T_cold − T_g) , f_hot(T_hot / T_max) )',
+    requiredInputs: ['plateau_stress', 'densification_strain', 'glass_transition_temp', 'max_service_temp'],
+    optionalInputs: [],
+    validRangeSummary: 'Captures viscoelastic cold glassy stiffening near/below T_g and hot plateau collapse approaching T_max.',
+    methodNotes:
+      'Derates ambient impact energy capacity at both the cold extreme T_cold (glassy stiffening near T_g) and hot extreme T_hot (thermal softening near T_max), reporting whichever temperature extreme governs.',
+  },
+  {
+    id: 'impact_repeat_hits',
+    name: 'Repeat-Hit Impact Degradation (Multi-Impact)',
+    shortName: 'Repeat Hits',
+    domain: 'impact',
+    stressorName: 'Repeated Impact Strikes',
+    stressorSymbol: 'N_hits',
+    stressorUnit: 'hits',
+    equationDisplay: 'N_fail = 1 + ln(E_imp / E_1) / ln(1 − 0.65 · (CS/100) · (E_imp / E_1)^1.25)',
+    requiredInputs: ['plateau_stress', 'densification_strain', 'compression_set'],
+    optionalInputs: [],
+    validRangeSummary: 'Same-site repeated impacts governed by ASTM D3574/D395 permanent compression set CS (%).',
+    methodNotes:
+      'Models progressive per-strike cell collapse and permanent thickness/plateau loss from compression set CS to compute allowable strikes before transmitted energy bottoms out the cushion.',
+  },
 ];
 
 export const FAILURE_MODE_MAP: Record<FailureModeId, FailureModeSpec> =
@@ -315,7 +415,7 @@ export function evaluateModePoint(
           : 'Ductile yielding (σ_y)';
       if (sigmaFrac < sy) {
         warnings.push(
-          `Flaw-sensitive regime: LEFM fracture (${sigmaFrac.toFixed(0)} MPa) occurs before bulk yield (${sy.toFixed(0)} MPa).`,
+          `Flaw-sensitive regime: LEFM fracture (${sigmaFrac.toFixed(2)} MPa) occurs before bulk yield (${sy.toFixed(2)} MPa).`,
         );
       }
       return {
@@ -330,11 +430,12 @@ export function evaluateModePoint(
       const E = vals.youngs_modulus;
       const nu = vals.poissons_ratio;
       const sy = vals.yield_strength;
-      if (E === undefined || nu === undefined || sy === undefined || E <= 0 || sy <= 0) return null;
+      if (E === undefined || nu === undefined || sy === undefined || E <= 0 || sy <= 0 || nu >= 0.5 || nu < 0) {
+        return null;
+      }
       const t = Math.max(0.1, service.wallThicknessMm);
       const L = Math.max(1, service.unsupportedSpanMm);
-      const kb = 4.0; // simply supported panel
-      // E in GPa -> * 1000 MPa
+      const kb = 4.0;
       const sigmaElastic = ((kb * Math.PI * Math.PI * (E * 1000)) / (12 * (1 - nu * nu))) * Math.pow(t / L, 2);
       const limit = Math.min(sy, sigmaElastic);
       const subMode =
@@ -488,7 +589,6 @@ export function evaluateModePoint(
         };
       }
       const tRef = vals.max_service_temp ?? 0.65 * tm;
-      // Exponential scaling around tRef, clamped smoothly
       const tempFactor = Math.min(40, Math.max(0.05, Math.exp(8.0 * (service.operatingTempK / tRef - 1))));
       const kpEff = kp * tempFactor;
       const allowableRecessionMm = 0.25 * Math.max(0.1, service.wallThicknessMm);
@@ -554,6 +654,102 @@ export function evaluateModePoint(
         failureLimit: limit,
         serviceDemand: service.electricFieldKVmm,
         governingSubMode: `Weibull t^-0.25 scaling (t = ${t.toFixed(2)} mm)`,
+        warnings,
+      };
+    }
+
+    case 'impact_energy': {
+      const spl = vals.plateau_stress;
+      const epsD = vals.densification_strain;
+      if (spl === undefined || epsD === undefined || spl <= 0 || epsD <= 0 || epsD >= 1) return null;
+      const eFail = computeImpactEnergyBase(spl, epsD, service.impactAreaCm2, service.padThicknessMm);
+      const inactive = service.impactEnergyJ <= 0;
+      if (inactive) {
+        warnings.push('Impact energy demand is 0 J; set impactEnergyJ in Expected Service Conditions to evaluate margin.');
+      }
+      const volCm3 = Math.max(0.1, service.impactAreaCm2) * (Math.max(1, service.padThicknessMm) / 10);
+      return {
+        failureLimit: eFail,
+        serviceDemand: service.impactEnergyJ,
+        governingSubMode: `Gibson-Ashby cellular absorption (${volCm3.toFixed(0)} cm³ pad, ε_D = ${(epsD * 100).toFixed(0)}%)`,
+        inactive,
+        warnings,
+      };
+    }
+
+    case 'impact_thermal_window': {
+      const spl = vals.plateau_stress;
+      const epsD = vals.densification_strain;
+      const tg = vals.glass_transition_temp;
+      const tmax = vals.max_service_temp;
+      if (spl === undefined || epsD === undefined || tg === undefined || tmax === undefined) return null;
+      if (spl <= 0 || epsD <= 0 || epsD >= 1 || tg <= 0 || tmax <= 0) return null;
+
+      const baseE = computeImpactEnergyBase(spl, epsD, service.impactAreaCm2, service.padThicknessMm);
+      const fCold = computeColdImpactRetention(service.impactTempMinK, tg);
+      const fHot = computeHotImpactRetention(service.impactTempMaxK, tmax);
+      const governingFactor = Math.min(fCold, fHot);
+      const limit = baseE * governingFactor;
+      const inactive = service.impactEnergyJ <= 0;
+
+      const coldGoverns = fCold <= fHot;
+      const subMode = coldGoverns
+        ? `Cold stiffening governs (T_cold ${service.impactTempMinK} K vs T_g ${tg.toFixed(0)} K: cold ${(fCold * 100).toFixed(0)}%, hot ${(fHot * 100).toFixed(0)}%)`
+        : `Hot softening governs (T_hot ${service.impactTempMaxK} K vs T_max ${tmax.toFixed(0)} K: cold ${(fCold * 100).toFixed(0)}%, hot ${(fHot * 100).toFixed(0)}%)`;
+
+      if (service.impactTempMinK <= tg) {
+        warnings.push(
+          `Cold service extreme (${service.impactTempMinK} K) drops below T_g (${tg.toFixed(0)} K); glassy stiffening sharply raises transmitted impact G-load.`,
+        );
+      }
+      if (service.impactTempMaxK >= tmax * 0.92) {
+        warnings.push(
+          `Hot service extreme (${service.impactTempMaxK} K) approaches T_max (${tmax.toFixed(0)} K); matrix softening causes premature bottom-out.`,
+        );
+      }
+
+      return {
+        failureLimit: limit,
+        serviceDemand: service.impactEnergyJ,
+        governingSubMode: subMode,
+        inactive,
+        warnings,
+      };
+    }
+
+    case 'impact_repeat_hits': {
+      const spl = vals.plateau_stress;
+      const epsD = vals.densification_strain;
+      const cs = vals.compression_set;
+      if (spl === undefined || epsD === undefined || cs === undefined) return null;
+      if (spl <= 0 || epsD <= 0 || epsD >= 1 || cs <= 0) return null;
+
+      const e1 = computeImpactEnergyBase(spl, epsD, service.impactAreaCm2, service.padThicknessMm);
+      if (service.impactEnergyJ <= 0) {
+        return {
+          failureLimit: 1000,
+          serviceDemand: service.impactRepeatCount,
+          governingSubMode: 'No impact energy demand specified (0 J)',
+          inactive: true,
+          warnings: ['Impact energy demand is 0 J; repeat-hit degradation is inactive.'],
+        };
+      }
+
+      const nFail = computeRepeatHitLimit(e1, service.impactEnergyJ, cs);
+      const u = service.impactEnergyJ / e1;
+      const subMode =
+        u >= 1
+          ? `Bottoms out on strike 1 (E_imp ${service.impactEnergyJ.toFixed(1)} J ≥ E_1 ${e1.toFixed(1)} J)`
+          : `Compression-set decay (CS = ${cs.toFixed(1)}%, hit-1 util ${(u * 100).toFixed(0)}%)`;
+
+      if (cs > 35) {
+        warnings.push(`High permanent compression set (${cs.toFixed(0)}%) indicates single-use crushable foam behavior.`);
+      }
+
+      return {
+        failureLimit: nFail,
+        serviceDemand: service.impactRepeatCount,
+        governingSubMode: subMode,
         warnings,
       };
     }
@@ -624,7 +820,9 @@ export function evaluateModeLimitNumeric(
       const E = vals.youngs_modulus;
       const nu = vals.poissons_ratio;
       const sy = vals.yield_strength;
-      if (E === undefined || nu === undefined || sy === undefined || E <= 0 || sy <= 0) return null;
+      if (E === undefined || nu === undefined || sy === undefined || E <= 0 || sy <= 0 || nu >= 0.5 || nu < 0) {
+        return null;
+      }
       const t = Math.max(0.1, service.wallThicknessMm);
       const L = Math.max(1, service.unsupportedSpanMm);
       const ratio = t / L;
@@ -749,6 +947,48 @@ export function evaluateModeLimitNumeric(
         inactive: false,
       };
     }
+    case 'impact_energy': {
+      const spl = vals.plateau_stress;
+      const epsD = vals.densification_strain;
+      if (spl === undefined || epsD === undefined || spl <= 0 || epsD <= 0 || epsD >= 1) return null;
+      return {
+        failureLimit: computeImpactEnergyBase(spl, epsD, service.impactAreaCm2, service.padThicknessMm),
+        serviceDemand: service.impactEnergyJ,
+        inactive: service.impactEnergyJ <= 0,
+      };
+    }
+    case 'impact_thermal_window': {
+      const spl = vals.plateau_stress;
+      const epsD = vals.densification_strain;
+      const tg = vals.glass_transition_temp;
+      const tmax = vals.max_service_temp;
+      if (spl === undefined || epsD === undefined || tg === undefined || tmax === undefined) return null;
+      if (spl <= 0 || epsD <= 0 || epsD >= 1 || tg <= 0 || tmax <= 0) return null;
+      const baseE = computeImpactEnergyBase(spl, epsD, service.impactAreaCm2, service.padThicknessMm);
+      const fCold = computeColdImpactRetention(service.impactTempMinK, tg);
+      const fHot = computeHotImpactRetention(service.impactTempMaxK, tmax);
+      return {
+        failureLimit: baseE * Math.min(fCold, fHot),
+        serviceDemand: service.impactEnergyJ,
+        inactive: service.impactEnergyJ <= 0,
+      };
+    }
+    case 'impact_repeat_hits': {
+      const spl = vals.plateau_stress;
+      const epsD = vals.densification_strain;
+      const cs = vals.compression_set;
+      if (spl === undefined || epsD === undefined || cs === undefined) return null;
+      if (spl <= 0 || epsD <= 0 || epsD >= 1 || cs <= 0) return null;
+      const e1 = computeImpactEnergyBase(spl, epsD, service.impactAreaCm2, service.padThicknessMm);
+      if (service.impactEnergyJ <= 0) {
+        return { failureLimit: 1000, serviceDemand: service.impactRepeatCount, inactive: true };
+      }
+      return {
+        failureLimit: computeRepeatHitLimit(e1, service.impactEnergyJ, cs),
+        serviceDemand: service.impactRepeatCount,
+        inactive: false,
+      };
+    }
   }
 }
 
@@ -798,6 +1038,11 @@ export function getServiceDemandForMode(
       return service.serviceHours;
     case 'dielectric_breakdown':
       return service.electricFieldKVmm;
+    case 'impact_energy':
+    case 'impact_thermal_window':
+      return service.impactEnergyJ;
+    case 'impact_repeat_hits':
+      return service.impactRepeatCount;
   }
 }
 
@@ -839,7 +1084,7 @@ function makeIncompleteScreening(params: {
 }
 
 /**
- * Stage 2: Adaptive Material × Use screening across the 12-mode closed library.
+ * Stage 2: Adaptive Material × Use screening across the 15-mode closed library.
  * Modes excluded by Material × Use selection stay cleanly separated and are not run unless enabled.
  */
 export function runFailureScreening(

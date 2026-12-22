@@ -1,9 +1,11 @@
 import {
   ApplicationUseCase,
   FailureModeId,
+  isSupportedMaterialClass,
   MATERIAL_CLASS_LABELS,
   MaterialClass,
   ModeSuggestion,
+  SupportedMaterialClass,
   TestSelectionDecision,
   TestSelectionTier,
   USE_CASE_LABELS,
@@ -22,43 +24,73 @@ const ALL_MODES: FailureModeId[] = [
   'oxidation_ablation',
   'radiation_damage',
   'dielectric_breakdown',
+  'impact_energy',
+  'impact_thermal_window',
+  'impact_repeat_hits',
 ];
+
+const RIGID_IMPACT_INCOMPATIBLE: Partial<Record<FailureModeId, string>> = {
+  impact_energy: 'Rigid structural metal/ceramic does not absorb impact via cellular foam/elastomer densification.',
+  impact_thermal_window: 'Viscoelastic T_g hot/cold impact window applies to elastomers and polymer foams, not rigid structural materials.',
+  impact_repeat_hits: 'Multi-hit cellular compression-set impact degradation applies to elastomers and foams.',
+};
 
 /**
  * Physical material compatibility rules: certain tests are physically meaningless
  * for certain material classes (e.g., dielectric breakdown on conductive metals,
- * interlaminar delamination on monolithic isotropic metals).
+ * cellular foam impact densification on rigid steel/tungsten, or high-T parabolic oxidation on foams).
  */
-const MATERIAL_INCOMPATIBLE: Record<MaterialClass, Partial<Record<FailureModeId, string>>> = {
+const MATERIAL_INCOMPATIBLE: Record<SupportedMaterialClass, Partial<Record<FailureModeId, string>>> = {
   austenitic_steel: {
     dielectric_breakdown: 'Austenitic steel is electrically conductive; dielectric breakdown does not apply.',
     interlaminar_delamination: 'Monolithic isotropic wrought steel has no laminar plies to delaminate.',
+    ...RIGID_IMPACT_INCOMPATIBLE,
   },
   refractory_metal: {
     dielectric_breakdown: 'Refractory metals are electrical conductors; dielectric breakdown is excluded.',
     interlaminar_delamination: 'Monolithic sintered/wrought refractory metal has no layered composite interface.',
+    ...RIGID_IMPACT_INCOMPATIBLE,
   },
   titanium_alloy: {
     dielectric_breakdown: 'Titanium alloy is electrically conductive; dielectric breakdown is excluded.',
     interlaminar_delamination: 'Monolithic wrought titanium alloy is non-laminated.',
+    ...RIGID_IMPACT_INCOMPATIBLE,
   },
   metallic_glass: {
     dielectric_breakdown: 'Bulk metallic glasses are electrically conductive amorphous metals.',
     interlaminar_delamination: 'Monolithic cast amorphous alloy has no composite plies.',
+    ...RIGID_IMPACT_INCOMPATIBLE,
   },
   general_structural: {
     dielectric_breakdown: 'Conductive structural alloy; dielectric breakdown does not apply.',
     interlaminar_delamination: 'Monolithic isotropic alloy has no laminar composite layers.',
+    ...RIGID_IMPACT_INCOMPATIBLE,
   },
   ceramic_composite: {
     dielectric_breakdown: 'Transition-metal carbide/metal-ligament composites are semi-conductive, not high-voltage insulators.',
+    ...RIGID_IMPACT_INCOMPATIBLE,
   },
   polymer_composite: {
     oxidation_ablation: 'Polymer matrices decompose at low T_m before refractory parabolic oxide scaling applies.',
+    ...RIGID_IMPACT_INCOMPATIBLE,
   },
   dielectric_ceramic: {
     corrosion: 'Dense technical nitride/oxide ceramics are chemically passive in standard aqueous environments unless caustic.',
     interlaminar_delamination: 'Monolithic sintered ceramic substrate has no composite fiber plies (CTE interface mismatch covers metallization bond).',
+    ...RIGID_IMPACT_INCOMPATIBLE,
+  },
+  elastomer: {
+    oxidation_ablation: 'Organic elastomers thermally decompose well below refractory parabolic oxide scaling regimes.',
+    interlaminar_delamination: 'Monolithic elastomer has no fibrous composite plies to delaminate.',
+    buckling: 'Elastomeric impact pads operate in large-strain compression rather than thin-plate elastic buckling.',
+    thermal_shock: 'Low-modulus viscoelastic elastomers accommodate rapid thermal gradients without brittle Kingery quench cracking.',
+  },
+  polymer_foam: {
+    oxidation_ablation: 'Cellular polymer foams decompose at low temperatures before refractory parabolic oxide scaling applies.',
+    interlaminar_delamination: 'Cellular foam has no layered composite fiber plies to delaminate.',
+    dielectric_breakdown: 'Open/closed-cell air-filled cushioning foams are not rated as high-voltage solid dielectrics.',
+    thermal_shock: 'Compliant low-modulus cellular foams do not fail by rigid-body Kingery elastic thermal quench cracking.',
+    buckling: 'Cellular foam wall collapse is captured by Gibson-Ashby plateau crush & impact energy absorption rather than thin-plate buckling.',
   },
 };
 
@@ -149,22 +181,36 @@ const USE_CASE_MATRIX: Record<
     secondary: ['oxidation_ablation', 'buckling'],
     summary: 'Corrosive wall thinning, elevated-temperature pressure creep, thermal transients, and cyclic piping stress.',
   },
+  impact_protection: {
+    primary: [
+      'impact_energy',
+      'impact_thermal_window',
+      'impact_repeat_hits',
+      'overheating',
+    ],
+    secondary: ['yield_fracture', 'fatigue', 'corrosion'],
+    summary: 'Single-strike energy absorption & bottom-out, cold glassy stiffening / hot thermal softening window, and multi-impact compression-set degradation.',
+  },
   general_mechanical: {
     primary: [
       'yield_fracture',
       'fatigue',
       'overheating',
       'thermal_shock',
+      'impact_energy',
+      'impact_thermal_window',
+      'impact_repeat_hits',
     ],
     secondary: ['buckling', 'creep', 'corrosion', 'thermal_expansion_mismatch'],
-    summary: 'Core mechanical, thermal, and cyclic structural limits with optional environmental checks.',
+    summary: 'Core mechanical, thermal, cyclic, or (for elastomers/foams) impact protection limits with optional environmental checks.',
   },
 };
 
 /**
  * Deterministic Material × Use Test Selection Engine.
- * Selects the appropriate subset of tests from the 12-mode closed library based on
+ * Selects the appropriate subset of tests from the 15-mode closed library based on
  * physical material compatibility, intended use case, AI report recommendations, and user overrides.
+ * For an 'unsupported' material class, all tests are cleanly excluded without borrowing composite/metal defaults.
  */
 export function selectTestsForMaterialAndUse(
   materialClass: MaterialClass,
@@ -172,6 +218,18 @@ export function selectTestsForMaterialAndUse(
   aiSuggestions: ModeSuggestion[] = [],
   userOverrides: Partial<Record<FailureModeId, boolean>> = {},
 ): TestSelectionDecision[] {
+  if (!isSupportedMaterialClass(materialClass)) {
+    return ALL_MODES.map((modeId) => ({
+      modeId,
+      tier: 'excluded',
+      included: false,
+      materialCompatible: false,
+      useRelevant: false,
+      reason:
+        'Unsupported material class — no calibrated constitutive model or assumed property ranges exist. Select a supported material family if applicable.',
+    }));
+  }
+
   const incompatibleMap = MATERIAL_INCOMPATIBLE[materialClass] ?? {};
   const useSpec = USE_CASE_MATRIX[useCase];
   const aiMap = new Map(aiSuggestions.map((s) => [s.modeId, s]));
@@ -208,7 +266,7 @@ export function selectTestsForMaterialAndUse(
 
     const defaultIncluded = tier === 'selected';
     const override = userOverrides[modeId];
-    // Never force-enable a physically incompatible test (e.g. dielectric test on copper/steel) unless material class changes
+    // Never force-enable a physically incompatible test unless material class changes
     const included = materialCompatible ? (override !== undefined ? override : defaultIncluded) : false;
 
     return {

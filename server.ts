@@ -177,12 +177,16 @@ function validateAttachmentPayload(raw: unknown): { ok: true; value: ValidatedAt
 const VALID_PROPERTY_KEYS = [
   'melting_point',
   'max_service_temp',
+  'glass_transition_temp',
   'density',
   'youngs_modulus',
   'poissons_ratio',
   'yield_strength',
   'uts',
   'fracture_toughness',
+  'plateau_stress',
+  'densification_strain',
+  'compression_set',
   'thermal_conductivity',
   'thermal_expansion',
   'fatigue_limit',
@@ -210,17 +214,24 @@ const VALID_MODE_IDS = [
   'oxidation_ablation',
   'radiation_damage',
   'dielectric_breakdown',
+  'impact_energy',
+  'impact_thermal_window',
+  'impact_repeat_hits',
 ];
 
 const PROPERTY_UNIT_GUIDE = `Canonical property keys and preferred units:
 - melting_point (K or °C)
 - max_service_temp (K or °C)
-- density (kg/m³ or g/cm³)
-- youngs_modulus (GPa or MPa)
+- glass_transition_temp (K or °C, viscoelastic T_g for elastomers/foams/polymers)
+- density (kg/m³, g/cm³, or lb/ft³)
+- youngs_modulus (GPa, MPa, or kPa — tensile, compressive, or flexural modulus; keep exact number and unit from source)
 - poissons_ratio (dimensionless)
-- yield_strength (MPa or ksi)
-- uts (MPa or ksi)
+- yield_strength (MPa, kPa, or ksi)
+- uts (MPa, kPa, or ksi)
 - fracture_toughness (MPa·√m)
+- plateau_stress (MPa or kPa — foam/elastomer compressive plateau or crush stress, CFD/CLD)
+- densification_strain (dimensionless 0–1 or % strain at foam lock-up/densification)
+- compression_set (% permanent residual set per ASTM D3574 / D395)
 - thermal_conductivity (W/(m·K))
 - thermal_expansion (10⁻⁶/K)
 - fatigue_limit (MPa at 10^7 cycles)
@@ -248,9 +259,13 @@ const EXTRACTION_SCHEMA = {
         'metallic_glass',
         'polymer_composite',
         'dielectric_ceramic',
+        'elastomer',
+        'polymer_foam',
         'general_structural',
+        'unsupported',
       ],
-      description: 'Material family inferred from the report composition.',
+      description:
+        'Material family inferred from the report composition. Use "elastomer" for rubbers/TPU/viscoelastic solid polymers, "polymer_foam" for cellular/PU/EVA/EPP/EPS foams, and "unsupported" if the material does not fit any supported engineering class (never guess composite or steel for an unrecognized material).',
     },
     useCase: {
       type: 'string',
@@ -262,6 +277,7 @@ const EXTRACTION_SCHEMA = {
         'high_voltage_electronics',
         'cryogenic_vessel',
         'industrial_chemical',
+        'impact_protection',
         'general_mechanical',
       ],
       description: 'Intended engineering application / service environment described in the report.',
@@ -295,7 +311,7 @@ const EXTRACTION_SCHEMA = {
     suggestedModes: {
       type: 'array',
       description:
-        'Applicability assessment for the 12 closed physics library failure modes based on material type and intended use.',
+        'Applicability assessment for the 15 closed physics library failure modes based on material type and intended use.',
       items: {
         type: 'object',
         properties: {
@@ -308,7 +324,8 @@ const EXTRACTION_SCHEMA = {
     },
     suggestedServiceConditions: {
       type: 'object',
-      description: 'Expected service conditions mentioned or implied by the application domain in the report.',
+      description:
+        'ONLY expected service conditions explicitly mentioned or directly required by the report. Omit any field not stated in the report.',
       properties: {
         operatingTempK: { type: 'number' },
         deltaTempK: { type: 'number' },
@@ -323,6 +340,12 @@ const EXTRACTION_SCHEMA = {
         electricFieldKVmm: { type: 'number' },
         matingCtePpmK: { type: 'number' },
         oxidizingAtmosphere: { type: 'boolean' },
+        impactEnergyJ: { type: 'number' },
+        impactAreaCm2: { type: 'number' },
+        padThicknessMm: { type: 'number' },
+        impactTempMinK: { type: 'number' },
+        impactTempMaxK: { type: 'number' },
+        impactRepeatCount: { type: 'number' },
       },
     },
   },
@@ -426,7 +449,7 @@ async function startServer() {
       }
 
       const systemInstruction =
-        'You are a strict engineering data extraction parser. Extract ONLY physical material properties explicitly stated with numbers in the provided material report or uploaded datasheet document/image. Copy the exact verbatim sourceSentence (or table row text) for every extracted value. NEVER invent, interpolate, or silently fill missing properties—omit any property not explicitly reported. Never invent physics equations. Classify the materialClass and intended application useCase accurately so the deterministic test selector chooses the right physical failure tests.';
+        'You are a strict engineering data extraction parser. Extract ONLY physical material properties explicitly stated with numbers in the provided material report or uploaded datasheet document/image. For every property, return the exact numeric value and exact unit as printed in the source (do NOT silently rescale numbers), and copy the exact verbatim sourceSentence (or table row) containing that number. NEVER invent, interpolate, or silently fill missing properties—omit any property not explicitly reported. Never invent physics equations. Classify materialClass accurately ("polymer_foam" for cellular/PU/EVA/EPP/EPS foams, "elastomer" for rubbers/TPU/viscoelastic elastomers, or "unsupported" if the material does not genuinely fit any listed engineering class—never force an unsupported material into ceramic_composite or general_structural). Only populate suggestedServiceConditions fields that are explicitly mentioned in the report.';
 
       const textPrompt = validatedAttachment
         ? `Extract explicit material properties, material class, intended use case, and applicable failure modes from the attached file "${validatedAttachment.name}"${
@@ -500,7 +523,10 @@ async function startServer() {
     next(err);
   });
 
-  const isProd = process.env.NODE_ENV === 'production';
+  const isProd =
+    process.env.NODE_ENV === 'production' ||
+    process.env.npm_lifecycle_event === 'start' ||
+    process.argv.includes('--production');
   if (!isProd) {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({

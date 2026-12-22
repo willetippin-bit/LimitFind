@@ -3,8 +3,8 @@ import { MATERIAL_PRESETS } from '../engine/benchmarks';
 import {
   applyAssumedRange,
   buildExplanationPayload,
+  buildFreshServiceConditions,
   clearPropertyToMissing,
-  mergeSuggestedServiceConditions,
   normalizeExtractedProperties,
   RawExtractedProperty,
 } from '../engine/extractor';
@@ -13,6 +13,8 @@ import { UploadedSourceFile } from '../engine/fileUpload';
 import { runAllSimulations, runCoupledPairAnalysis } from '../engine/simulator';
 import {
   ApplicationUseCase,
+  createEmptyPropertyMap,
+  createNeutralServiceConditions,
   FailureModeId,
   MaterialClass,
   MaterialPropertyKey,
@@ -24,7 +26,7 @@ import {
 
 export type ActiveTab = 'extract' | 'screen' | 'simulate' | 'report' | 'benchmarks';
 
-interface WorkspaceState {
+export interface WorkspaceState {
   activeTab: ActiveTab;
   activePresetId: string | null;
   materialName: string;
@@ -45,7 +47,7 @@ interface WorkspaceState {
   explainError: string | null;
 }
 
-type WorkspaceAction =
+export type WorkspaceAction =
   | { type: 'SET_TAB'; tab: ActiveTab }
   | { type: 'SELECT_PRESET'; presetId: string; targetTab?: ActiveTab }
   | { type: 'SET_MATERIAL_NAME'; name: string }
@@ -76,9 +78,15 @@ type WorkspaceAction =
   | { type: 'SET_EXPLAIN_ERROR'; error: string | null }
   | { type: 'SET_NARRATIVE'; narrative: ReportNarrative | null };
 
+function deriveMaterialNameFromFile(fileName: string): string {
+  const withoutExt = fileName.replace(/\.[^.]+$/, '');
+  const cleaned = withoutExt.replace(/[_-]+/g, ' ').replace(/\s+/g, ' ').trim();
+  return cleaned || 'Uploaded Material';
+}
+
 const INITIAL_PRESET = MATERIAL_PRESETS[0];
 
-const INITIAL_STATE: WorkspaceState = {
+export const INITIAL_STATE: WorkspaceState = {
   activeTab: 'extract',
   activePresetId: INITIAL_PRESET.id,
   materialName: INITIAL_PRESET.name,
@@ -99,7 +107,7 @@ const INITIAL_STATE: WorkspaceState = {
   explainError: null,
 };
 
-function workspaceReducer(state: WorkspaceState, action: WorkspaceAction): WorkspaceState {
+export function workspaceReducer(state: WorkspaceState, action: WorkspaceAction): WorkspaceState {
   switch (action.type) {
     case 'SET_TAB':
       return { ...state, activeTab: action.tab };
@@ -143,19 +151,35 @@ function workspaceReducer(state: WorkspaceState, action: WorkspaceAction): Works
         extractError: null,
       };
 
-    case 'SET_UPLOADED_FILE':
+    case 'SET_UPLOADED_FILE': {
+      if (!action.file) {
+        return {
+          ...state,
+          uploadedFile: null,
+          extractError: null,
+        };
+      }
+      // Full clean-slate reset on any new file upload so no properties, class,
+      // suggestions, or service conditions (e.g. 1720 K / oxidizing atmosphere)
+      // carry over from the previous material.
       return {
         ...state,
+        activePresetId: null,
+        classification: 'speculative_report',
+        materialName: deriveMaterialNameFromFile(action.file.name),
+        materialClass: 'unsupported',
+        useCase: 'general_mechanical',
         uploadedFile: action.file,
-        activePresetId: action.file ? null : state.activePresetId,
-        reportText:
-          action.extractedText !== undefined
-            ? action.extractedText
-            : action.file && action.file.kind !== 'text'
-              ? ''
-              : state.reportText,
+        reportText: action.extractedText !== undefined ? action.extractedText : '',
+        properties: createEmptyPropertyMap(),
+        service: createNeutralServiceConditions(),
+        aiSuggestions: [],
+        modeOverrides: {},
         extractError: null,
+        explainError: null,
+        narrative: null,
       };
+    }
 
     case 'SET_EXTRACT_ERROR':
       return { ...state, extractError: action.error };
@@ -163,25 +187,30 @@ function workspaceReducer(state: WorkspaceState, action: WorkspaceAction): Works
     case 'SET_EXTRACTING':
       return { ...state, extracting: action.extracting };
 
-    case 'APPLY_EXTRACTION_RESULT':
+    case 'APPLY_EXTRACTION_RESULT': {
+      const resolvedClass: MaterialClass = action.materialClass ?? 'unsupported';
+      const resolvedUseCase: ApplicationUseCase = action.useCase ?? 'general_mechanical';
       return {
         ...state,
         activePresetId: null,
         classification: 'speculative_report',
-        materialName: action.materialName?.trim() || state.materialName,
-        materialClass: action.materialClass ?? state.materialClass,
-        useCase: action.useCase ?? state.useCase,
+        materialName: action.materialName?.trim() || state.materialName || 'Extracted Material',
+        materialClass: resolvedClass,
+        useCase: resolvedUseCase,
         properties: action.properties,
-        aiSuggestions: action.suggestedModes ?? state.aiSuggestions,
-        service: mergeSuggestedServiceConditions(state.service, action.suggestedServiceConditions),
+        aiSuggestions: action.suggestedModes ?? [],
+        // Always start from clean neutral service defaults for the newly extracted material
+        service: buildFreshServiceConditions(resolvedUseCase, action.suggestedServiceConditions),
         reportText:
           state.reportText.trim().length === 0 && action.documentExcerpt
             ? action.documentExcerpt
             : state.reportText,
         modeOverrides: {},
         narrative: null,
+        explainError: null,
         extractError: null,
       };
+    }
 
     case 'APPLY_ASSUMED': {
       let nextProps = state.properties;
@@ -210,6 +239,7 @@ function workspaceReducer(state: WorkspaceState, action: WorkspaceAction): Works
             value: action.value,
             min: action.min,
             max: action.max,
+            rangeWarning: null,
             assumptionNote:
               current.status === 'missing'
                 ? 'Manually entered engineering estimate'
@@ -322,10 +352,11 @@ export function useAnalysisWorkspace() {
         throw new Error(data?.error || `Extraction failed (HTTP ${res.status}).`);
       }
 
-      const referenceText = trimmed || (typeof data.documentExcerpt === 'string' ? data.documentExcerpt : '');
+      // Only pass actual user-supplied text (never the AI's own documentExcerpt) so binary PDF/image
+      // extractions cannot self-verify hallucinated sentences.
       const normalized = normalizeExtractedProperties(
         (data.extractedProperties ?? []) as RawExtractedProperty[],
-        referenceText,
+        binaryAttachment ? '' : trimmed,
         {
           sourceFileName: state.uploadedFile?.name ?? data.sourceFileName ?? null,
           isBinaryAttachment: Boolean(binaryAttachment),
