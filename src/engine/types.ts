@@ -117,74 +117,123 @@ export interface MaterialPropertyRecord {
 
 export type MaterialPropertyMap = Record<MaterialPropertyKey, MaterialPropertyRecord>;
 
+export type ServiceFieldKey = keyof ServiceConditions;
+export type ServiceFieldStatus = 'confirmed' | 'assumed' | 'missing';
+export type ServiceProvenanceMap = Record<ServiceFieldKey, ServiceFieldStatus>;
+
 export interface ServiceConditions {
-  operatingTempK: number;
-  deltaTempK: number;
-  appliedStressMPa: number;
-  cyclicStressAmpMPa: number;
-  targetCycles: number;
-  serviceHours: number;
-  neutronDoseDpa: number;
-  corrosiveEnvSeverity: number; // 0 = inert/vacuum, 1 = marine/steam, 2.5 = aggressive acid/salt
-  wallThicknessMm: number;
-  initialFlawMm: number;
-  geometryFactorY: number;
+  operatingTempK: number | null;
+  deltaTempK: number | null;
+  appliedStressMPa: number | null;
+  cyclicStressAmpMPa: number | null;
+  targetCycles: number | null;
+  serviceHours: number | null;
+  neutronDoseDpa: number | null;
+  corrosiveEnvSeverity: number | null; // 0 = inert/vacuum, 1 = marine/steam, 2.5 = aggressive acid/salt
+  wallThicknessMm: number | null;
+  initialFlawMm: number | null;
+  geometryFactorY: number | null;
   // Domain-specific structural / electrical / thermal stressors
-  unsupportedSpanMm: number; // for buckling
-  interlaminarShearMPa: number; // for composites / laminates
-  electricFieldKVmm: number; // for high-voltage dielectrics
-  matingCtePpmK: number; // mating substrate CTE for thermal mismatch (10^-6 / K)
-  oxidizingAtmosphere: boolean; // whether dry high-temp oxidizing gas is present
-  // Impact protection stressors (elastomers & foams)
-  impactEnergyJ: number; // single-strike kinetic impact energy (J)
-  impactAreaCm2: number; // effective striker/anvil contact footprint (cm²)
-  padThicknessMm: number; // cushion / liner thickness (mm)
-  impactTempMinK: number; // cold impact test extreme (K)
-  impactTempMaxK: number; // hot impact test extreme (K)
-  impactRepeatCount: number; // required repeated impacts on same site
+  unsupportedSpanMm: number | null; // for buckling
+  interlaminarShearMPa: number | null; // for composites / laminates
+  electricFieldKVmm: number | null; // for high-voltage dielectrics
+  matingCtePpmK: number | null; // mating substrate CTE for thermal mismatch (10^-6 / K)
+  oxidizingAtmosphere: boolean | null; // whether dry high-temp oxidizing gas is present
+  // Impact protection stressors (elastomers & foams, EN 1621 transmitted force in kN)
+  impactEnergyJ: number | null; // single-strike kinetic impact energy (J)
+  impactAreaCm2: number | null; // effective striker/anvil contact footprint (cm²)
+  padThicknessMm: number | null; // cushion / liner thickness (mm)
+  impactTempMinK: number | null; // cold impact test extreme (K)
+  impactTempMaxK: number | null; // hot impact test extreme (K)
+  impactRepeatCount: number | null; // required repeated impacts on same site
+  impactForceLimitKN: number | null; // EN 1621 allowable peak transmitted force (kN; e.g. 20 kN Level 2 / 35 kN Level 1)
 }
 
-export const NEUTRAL_SERVICE_CONDITIONS: ServiceConditions = {
-  operatingTempK: 295, // 22 °C ambient room temperature
-  deltaTempK: 0,
-  appliedStressMPa: 0,
-  cyclicStressAmpMPa: 0,
-  targetCycles: 1e6,
-  serviceHours: 8760,
-  neutronDoseDpa: 0,
-  corrosiveEnvSeverity: 0,
-  wallThicknessMm: 10,
-  initialFlawMm: 0.5,
-  geometryFactorY: 1.12,
-  unsupportedSpanMm: 100,
-  interlaminarShearMPa: 0,
-  electricFieldKVmm: 0,
-  matingCtePpmK: 10,
-  oxidizingAtmosphere: false,
-  impactEnergyJ: 0,
-  impactAreaCm2: 30,
-  padThicknessMm: 20,
-  impactTempMinK: 253, // -20 °C
-  impactTempMaxK: 323, // +50 °C
-  impactRepeatCount: 1,
+export const SERVICE_FIELD_LABELS: Record<ServiceFieldKey, string> = {
+  operatingTempK: 'Operating Temperature (K)',
+  deltaTempK: 'Thermal Shock ΔT (K)',
+  appliedStressMPa: 'Applied Structural Stress (MPa)',
+  cyclicStressAmpMPa: 'Cyclic Stress Amplitude σ_a (MPa)',
+  targetCycles: 'Target Fatigue Cycles (N)',
+  serviceHours: 'Service Life (hr)',
+  neutronDoseDpa: 'Radiation Dose (dpa)',
+  corrosiveEnvSeverity: 'Corrosion Severity (×)',
+  wallThicknessMm: 'Wall Thickness (mm)',
+  initialFlawMm: 'Inspection Flaw Depth a_0 (mm)',
+  geometryFactorY: 'Flaw Geometry Factor Y',
+  unsupportedSpanMm: 'Unsupported Span (mm)',
+  interlaminarShearMPa: 'Interlaminar Shear Stress (MPa)',
+  electricFieldKVmm: 'Applied Electric Field (kV/mm)',
+  matingCtePpmK: 'Mating Substrate CTE (ppm/K)',
+  oxidizingAtmosphere: 'Oxidizing Atmosphere',
+  impactEnergyJ: 'Impact Energy E_imp (J)',
+  impactAreaCm2: 'Contact Footprint (cm²)',
+  padThicknessMm: 'Pad Thickness (mm)',
+  impactTempMinK: 'Cold Impact Temp (K)',
+  impactTempMaxK: 'Hot Impact Temp (K)',
+  impactRepeatCount: 'Repeat Strikes (hits)',
+  impactForceLimitKN: 'EN 1621 Force Limit (kN)',
 };
 
-export function createNeutralServiceConditions(
-  useCase?: ApplicationUseCase,
-): ServiceConditions {
-  if (useCase === 'impact_protection') {
-    return {
-      ...NEUTRAL_SERVICE_CONDITIONS,
-      operatingTempK: 295,
-      impactEnergyJ: 40,
-      impactAreaCm2: 35,
-      padThicknessMm: 22,
-      impactTempMinK: 253, // -20 °C
-      impactTempMaxK: 323, // +50 °C
-      impactRepeatCount: 5,
-    };
+export const EMPTY_SERVICE_CONDITIONS: ServiceConditions = {
+  operatingTempK: null,
+  deltaTempK: null,
+  appliedStressMPa: null,
+  cyclicStressAmpMPa: null,
+  targetCycles: null,
+  serviceHours: null,
+  neutronDoseDpa: null,
+  corrosiveEnvSeverity: null,
+  wallThicknessMm: null,
+  initialFlawMm: null,
+  geometryFactorY: null,
+  unsupportedSpanMm: null,
+  interlaminarShearMPa: null,
+  electricFieldKVmm: null,
+  matingCtePpmK: null,
+  oxidizingAtmosphere: null,
+  impactEnergyJ: null,
+  impactAreaCm2: null,
+  padThicknessMm: null,
+  impactTempMinK: null,
+  impactTempMaxK: null,
+  impactRepeatCount: null,
+  impactForceLimitKN: null,
+};
+
+/** Standard EN 1621-1 Level 2 reference impact envelope — ONLY applied as explicitly labeled "assumed" until confirmed by the user. */
+export const ASSUMED_EN1621_IMPACT_CONDITIONS: Partial<ServiceConditions> = {
+  impactEnergyJ: 50,
+  impactAreaCm2: 35,
+  padThicknessMm: 22,
+  impactTempMinK: 253, // -20 °C
+  impactTempMaxK: 323, // +50 °C
+  impactRepeatCount: 5,
+  impactForceLimitKN: 20, // EN 1621-1 Level 2 transmitted force limit
+};
+
+export function createEmptyServiceProvenance(): ServiceProvenanceMap {
+  const keys = Object.keys(EMPTY_SERVICE_CONDITIONS) as ServiceFieldKey[];
+  const prov = {} as ServiceProvenanceMap;
+  for (const k of keys) prov[k] = 'missing';
+  return prov;
+}
+
+export function createConfirmedServiceProvenance(service: ServiceConditions): ServiceProvenanceMap {
+  const keys = Object.keys(EMPTY_SERVICE_CONDITIONS) as ServiceFieldKey[];
+  const prov = {} as ServiceProvenanceMap;
+  for (const k of keys) {
+    prov[k] = service[k] !== null && service[k] !== undefined ? 'confirmed' : 'missing';
   }
-  return { ...NEUTRAL_SERVICE_CONDITIONS };
+  return prov;
+}
+
+/**
+ * Returns a clean-slate ServiceConditions object where every unknown condition is blank (null).
+ * Never substitutes 295 K, 0 MPa, or unconfirmed impact defaults as confirmed data.
+ */
+export function createNeutralServiceConditions(): ServiceConditions {
+  return { ...EMPTY_SERVICE_CONDITIONS };
 }
 
 export type FailureModeId =
@@ -204,19 +253,48 @@ export type FailureModeId =
   | 'impact_thermal_window'
   | 'impact_repeat_hits';
 
+export const ALL_FAILURE_MODE_IDS: readonly FailureModeId[] = [
+  'overheating',
+  'thermal_shock',
+  'thermal_expansion_mismatch',
+  'yield_fracture',
+  'buckling',
+  'interlaminar_delamination',
+  'fatigue',
+  'creep',
+  'corrosion',
+  'oxidation_ablation',
+  'radiation_damage',
+  'dielectric_breakdown',
+  'impact_energy',
+  'impact_thermal_window',
+  'impact_repeat_hits',
+];
+
+export type ModeEvaluationKind = 'capacity_above_demand' | 'response_below_limit';
+
 export interface FailureModeSpec {
   id: FailureModeId;
   name: string;
   shortName: string;
   domain: 'thermal' | 'mechanical' | 'impact' | 'cyclic_creep' | 'environmental' | 'electrical';
+  evaluationKind?: ModeEvaluationKind;
   stressorName: string;
   stressorSymbol: string;
   stressorUnit: string;
   equationDisplay: string;
   requiredInputs: MaterialPropertyKey[];
   optionalInputs: MaterialPropertyKey[];
+  requiredServiceFields: ServiceFieldKey[];
   validRangeSummary: string;
   methodNotes: string;
+}
+
+export interface ClassFitResult {
+  valid: boolean;
+  reason: string | null;
+  detectedUnsupportedTerm: string | null;
+  mismatchField?: 'density' | 'youngs_modulus' | 'material_type';
 }
 
 export interface ModeSuggestion {
@@ -242,6 +320,7 @@ export type ScreeningStatus =
   | 'marginal'
   | 'nominal'
   | 'inactive'
+  | 'not_assessed'
   | 'unassessable'
   | 'excluded';
 
@@ -254,7 +333,9 @@ export interface ScreeningResult {
   usesAssumedInputs: boolean;
   assumedInputKeys: MaterialPropertyKey[];
   missingInputKeys: MaterialPropertyKey[];
-  serviceDemand: number;
+  missingServiceFields?: ServiceFieldKey[];
+  unconfirmedServiceFields?: ServiceFieldKey[];
+  serviceDemand: number | null;
   nominalFailureLimit: number | null;
   utilizationRatio: number | null;
   safetyFactor: number | null;
@@ -292,10 +373,13 @@ export interface SensitivityBar {
 export interface FailureSimulationResult {
   modeId: FailureModeId;
   spec: FailureModeSpec;
+  evaluationKind?: ModeEvaluationKind;
   evaluable: boolean;
   included: boolean;
   usesAssumedInputs: boolean;
   missingInputKeys: MaterialPropertyKey[];
+  missingServiceFields?: ServiceFieldKey[];
+  unconfirmedServiceFields?: ServiceFieldKey[];
   sampleCount: number;
   seed: number;
   serviceDemand: number;
@@ -306,6 +390,13 @@ export interface FailureSimulationResult {
   p95Failure: number;
   stdDev: number;
   probFailureAtService: number;
+  /** Optional secondary metric (e.g., critical impact energy J before crossing EN 1621 force ceiling). */
+  criticalEnergyJ?: number;
+  rampXLabel?: string;
+  rampXUnit?: string;
+  rampYLabel?: string;
+  rampYUnit?: string;
+  rampThresholdY?: number;
   summaryHeadline: string;
   rampCurve: RampPoint[];
   histogram: HistogramBin[];
@@ -335,9 +426,14 @@ export interface CoupledPairResult {
   xUnit: string;
   yLabel: string;
   yUnit: string;
+  /** 'below_curve' (standard allowable limit curve) or 'below_ceiling' (EN 1621 transmitted force kN staying below horizontal ceilingY). */
+  limitDirection?: 'below_curve' | 'below_ceiling';
+  ceilingY?: number;
   equationNote: string;
   evaluable: boolean;
   missingInputKeys: MaterialPropertyKey[];
+  missingServiceFields?: ServiceFieldKey[];
+  unconfirmedServiceFields?: ServiceFieldKey[];
   usesAssumedInputs: boolean;
   operatingPoint: { x: number; y: number };
   xMax: number;
@@ -877,6 +973,37 @@ export const PROPERTY_DEFINITIONS: PropertyDefinition[] = [
     },
   },
 ];
+
+export const RECOMMENDED_LAB_TESTS: Record<MaterialPropertyKey, string> = {
+  melting_point: 'Differential Scanning Calorimetry (DSC, ASTM E794) or TGA / DTA thermal decomposition',
+  max_service_temp: 'Isothermal heat-aging / thermal stability screening (UL 746B / ASTM D3045 / furnace exposure)',
+  glass_transition_temp: 'Dynamic Mechanical Analysis (DMA, ASTM D4065, tan δ peak) or DSC (ASTM E1356)',
+  density: 'Archimedes / pycnometer density (ASTM D792) or cellular bulk density (ASTM D3574 Test A / ISO 845)',
+  youngs_modulus: 'Tensile or 3-point flexural modulus (ASTM E111 / D638 / D790 / ISO 527)',
+  poissons_ratio: 'Biaxial strain-gauge or DIC tensile test (ASTM E132 / D638)',
+  yield_strength: 'Uniaxial tensile or compressive 0.2% offset yield test (ASTM E8 / D638 / D695)',
+  uts: 'Uniaxial tensile test to rupture (ASTM E8 / D638 / D412)',
+  fracture_toughness: 'Compact-tension (CT) or SENB plane-strain fracture toughness (ASTM E399 / D5045)',
+  plateau_stress: 'Compressive stress–strain plateau / CLD curve (ASTM D3574 Test C / ISO 3386, 25–70% deflection)',
+  densification_strain: 'Full compressive stress–strain curve to densification lock-up knee (ASTM D3574 / ISO 3386)',
+  compression_set: 'Constant-deflection compression set (ASTM D3574 Test D / ISO 1856, 50% strain, 22 h @ 70 °C)',
+  thermal_conductivity: 'Laser-flash diffusivity (ASTM E1461) or guarded hot-plate (ASTM C177)',
+  thermal_expansion: 'Push-rod dilatometry or TMA linear CTE (ASTM E228 / E831)',
+  fatigue_limit: 'Force-controlled axial/rotating-beam S–N fatigue testing (ASTM E466, R = −1 to 10⁷ cycles)',
+  basquin_exponent: 'Multi-stress-level S–N curve regression across 10⁴–10⁷ cycles (ASTM E466)',
+  creep_activation_energy: 'Multi-temperature constant-load creep testing (ASTM E139) for Arrhenius Q_c fit',
+  creep_exponent: 'Multi-stress isothermal steady-state creep testing (ASTM E139) for Norton slope n',
+  creep_prefactor: 'Steady-state secondary creep rate calibration (ASTM E139 / ASME BPVC)',
+  dpa_swelling_threshold: 'Ion-beam or test-reactor irradiation swelling & post-irradiation tensile testing (ASTM E521)',
+  corrosion_rate_ref: 'Immersion weight-loss or potentiodynamic polarization corrosion testing (ASTM G31 / G59)',
+  ilss: 'Short-beam shear interlaminar strength test (ASTM D2344 / ISO 14130)',
+  oxidation_rate_kp: 'Isothermal thermogravimetric analysis (TGA) in dry air at target operating temperature',
+  dielectric_strength: 'Short-time dielectric breakdown voltage test on 1 mm plaque (ASTM D149 / IEC 60243)',
+};
+
+export function getRecommendedLabTest(key: MaterialPropertyKey): string {
+  return RECOMMENDED_LAB_TESTS[key];
+}
 
 export const PROPERTY_DEF_MAP: Record<MaterialPropertyKey, PropertyDefinition> =
   PROPERTY_DEFINITIONS.reduce(

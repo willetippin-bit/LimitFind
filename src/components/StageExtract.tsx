@@ -6,6 +6,8 @@ import { UploadedSourceFile } from '../engine/fileUpload';
 import { formatEngineeringValue } from '../engine/simulator';
 import {
   ApplicationUseCase,
+  ClassFitResult,
+  getRecommendedLabTest,
   isSupportedMaterialClass,
   MATERIAL_CLASS_LABELS,
   MaterialClass,
@@ -14,21 +16,25 @@ import {
   PROPERTY_DEFINITIONS,
   ScreeningResult,
   ServiceConditions,
+  ServiceFieldKey,
+  ServiceProvenanceMap,
   USE_CASE_LABELS,
 } from '../engine/types';
 import { FileDropzone } from './FileDropzone';
 import { ServiceConditionsPanel } from './ServiceConditionsPanel';
-import { PropertyStatusLabel } from './StatusText';
+import { ClassFitBanner, PropertyStatusLabel } from './StatusText';
 
 interface StageExtractProps {
   activePresetId: string | null;
   materialName: string;
   materialClass: MaterialClass;
   useCase: ApplicationUseCase;
+  classFit: ClassFitResult;
   reportText: string;
-  uploadedFile: UploadedSourceFile | null;
+  uploadedFiles: UploadedSourceFile[];
   properties: MaterialPropertyMap;
   service: ServiceConditions;
+  serviceProvenance: ServiceProvenanceMap;
   screening: ScreeningResult[];
   extracting: boolean;
   extractError: string | null;
@@ -37,8 +43,9 @@ interface StageExtractProps {
   onChangeMaterialClass: (mc: MaterialClass) => void;
   onChangeUseCase: (uc: ApplicationUseCase) => void;
   onChangeReportText: (txt: string) => void;
-  onFileLoaded: (file: UploadedSourceFile, extractedText?: string) => void;
-  onFileRemoved: () => void;
+  onFilesLoaded: (files: UploadedSourceFile[]) => void;
+  onFileRemoved: (fileId: string) => void;
+  onClearInput: () => void;
   onFileError: (message: string) => void;
   onExtractWithAI: () => void;
   onApplyAssumed: (key: MaterialPropertyKey) => void;
@@ -50,6 +57,8 @@ interface StageExtractProps {
     max: number | null,
   ) => void;
   onUpdateService: (patch: Partial<ServiceConditions>) => void;
+  onConfirmServiceFields: (keys: ServiceFieldKey[]) => void;
+  onClearAssumedServiceFields: () => void;
   onAdvanceToScreen: () => void;
 }
 
@@ -58,10 +67,12 @@ export function StageExtract({
   materialName,
   materialClass,
   useCase,
+  classFit,
   reportText,
-  uploadedFile,
+  uploadedFiles,
   properties,
   service,
+  serviceProvenance,
   screening,
   extracting,
   extractError,
@@ -70,14 +81,17 @@ export function StageExtract({
   onChangeMaterialClass,
   onChangeUseCase,
   onChangeReportText,
-  onFileLoaded,
+  onFilesLoaded,
   onFileRemoved,
+  onClearInput,
   onFileError,
   onExtractWithAI,
   onApplyAssumed,
   onResetToMissing,
   onUpdatePropertyNumeric,
   onUpdateService,
+  onConfirmServiceFields,
+  onClearAssumedServiceFields,
   onAdvanceToScreen,
 }: StageExtractProps) {
   const [showAllProperties, setShowAllProperties] = useState(false);
@@ -87,10 +101,10 @@ export function StageExtract({
   const [editMin, setEditMin] = useState('');
   const [editMax, setEditMax] = useState('');
 
-  const isUnsupported = !isSupportedMaterialClass(materialClass);
+  const isUnsupportedOrMismatch = !isSupportedMaterialClass(materialClass) || !classFit.valid;
 
   const activeBatteryKeys = useMemo(() => {
-    const keys = new Set<MaterialPropertyKey>(isUnsupported ? [] : ['density']);
+    const keys = new Set<MaterialPropertyKey>(isUnsupportedOrMismatch ? [] : ['density']);
     for (const sc of screening) {
       if (sc.selection.included) {
         for (const k of FAILURE_MODE_MAP[sc.modeId].requiredInputs) keys.add(k);
@@ -98,16 +112,16 @@ export function StageExtract({
       }
     }
     return keys;
-  }, [screening, isUnsupported]);
+  }, [screening, isUnsupportedOrMismatch]);
 
   const visibleDefs = useMemo(() => {
     if (showAllProperties) return PROPERTY_DEFINITIONS;
     const filtered = PROPERTY_DEFINITIONS.filter(
       (d) => activeBatteryKeys.has(d.key) || properties[d.key].status !== 'missing',
     );
-    if (isUnsupported) return filtered;
+    if (isUnsupportedOrMismatch) return filtered;
     return filtered.length > 0 ? filtered : PROPERTY_DEFINITIONS.slice(0, 12);
-  }, [showAllProperties, activeBatteryKeys, properties, isUnsupported]);
+  }, [showAllProperties, activeBatteryKeys, properties, isUnsupportedOrMismatch]);
 
   const stats = useMemo(() => {
     let extracted = 0;
@@ -136,6 +150,7 @@ export function StageExtract({
   };
 
   const commitEdit = (key: MaterialPropertyKey) => {
+    if (editVal.trim() === '') return;
     const num = Number(editVal);
     if (!Number.isFinite(num)) return;
     const lo = editMin.trim() === '' ? null : Number(editMin);
@@ -149,7 +164,18 @@ export function StageExtract({
     setEditingKey(null);
   };
 
-  const hasBinaryAttachment = Boolean(uploadedFile && uploadedFile.kind !== 'text');
+  const handleEditKeyDown = (e: React.KeyboardEvent<HTMLInputElement>, key: MaterialPropertyKey) => {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      commitEdit(key);
+    } else if (e.key === 'Escape') {
+      e.preventDefault();
+      setEditingKey(null);
+    }
+  };
+
+  const binaryFileCount = uploadedFiles.filter((f) => f.kind !== 'text').length;
+  const hasBinaryAttachments = binaryFileCount > 0;
 
   return (
     <div className="space-y-6">
@@ -164,7 +190,8 @@ export function StageExtract({
           </h1>
           <p className="text-sm text-slate-600 mt-1 max-w-3xl">
             Upload a datasheet (PDF, image scan, or text file) or paste a technical report. Every extracted property
-            keeps its exact value, units, and source quote; missing values stay flagged unless explicitly assumed.
+            keeps its exact value, units, and unit-checked source quote; missing values and blank service conditions
+            stay clearly flagged.
           </p>
         </div>
 
@@ -183,18 +210,8 @@ export function StageExtract({
         </div>
       </div>
 
-      {isUnsupported && (
-        <div
-          role="status"
-          className="p-4 bg-amber-50 border border-amber-300 text-xs text-amber-950 flex flex-col sm:flex-row sm:items-center justify-between gap-2"
-        >
-          <div>
-            <strong className="font-semibold">Unsupported Material Class:</strong> No calibrated failure physics or
-            assumed property ranges exist for an unclassified/unsupported material. LimitState will not borrow
-            composite or structural alloy assumptions. Run AI extraction on your uploaded report or choose a supported
-            material family below (including Elastomer or Cellular / Impact Foam).
-          </div>
-        </div>
+      {isUnsupportedOrMismatch && (
+        <ClassFitBanner materialClass={materialClass} classFit={classFit} context="extract" />
       )}
 
       {/* Preset Library Selector */}
@@ -242,7 +259,8 @@ export function StageExtract({
               Material Classification &amp; Intended Use
             </h2>
             <p className="text-xs text-slate-500">
-              The screening engine chooses which physical failure tests to run from this Material × Use pairing.
+              The screening engine checks that the selected class fits the material&rsquo;s physical envelope before
+              activating tests.
             </p>
             <div className="space-y-3">
               <div>
@@ -305,13 +323,10 @@ export function StageExtract({
                 <FileText className="w-4 h-4 text-slate-500" aria-hidden="true" />
                 Source Material Report
               </label>
-              {(reportText.length > 0 || uploadedFile) && (
+              {(reportText.length > 0 || uploadedFiles.length > 0 || activePresetId !== null || stats.extracted > 0 || stats.assumed > 0) && (
                 <button
                   type="button"
-                  onClick={() => {
-                    onChangeReportText('');
-                    if (uploadedFile) onFileRemoved();
-                  }}
+                  onClick={onClearInput}
                   className="text-xs text-slate-500 hover:text-slate-900 underline"
                 >
                   Clear input
@@ -320,21 +335,21 @@ export function StageExtract({
             </div>
 
             <FileDropzone
-              uploadedFile={uploadedFile}
+              uploadedFiles={uploadedFiles}
               disabled={extracting}
-              onFileLoaded={onFileLoaded}
+              onFilesLoaded={onFilesLoaded}
               onFileRemoved={onFileRemoved}
               onFileError={onFileError}
             />
 
             <textarea
               id="report-text-input"
-              rows={hasBinaryAttachment ? 4 : 9}
+              rows={hasBinaryAttachments ? 4 : 9}
               value={reportText}
               onChange={(e) => onChangeReportText(e.target.value)}
               placeholder={
-                hasBinaryAttachment
-                  ? 'Optional supplemental notes or service context to combine with the attached file...'
+                hasBinaryAttachments
+                  ? 'Optional supplemental notes or service context to combine with the attached file(s)...'
                   : 'Or paste any speculative or engineering material datasheet, paper abstract, or laboratory test summary...'
               }
               className="w-full p-3 text-xs font-mono leading-relaxed border border-slate-300 bg-slate-50/50 text-slate-800 focus:bg-white focus:outline-none focus:border-blue-700"
@@ -364,7 +379,11 @@ export function StageExtract({
                 ) : (
                   <>
                     <Sparkles className="w-3.5 h-3.5" aria-hidden="true" />
-                    {hasBinaryAttachment ? 'Extract File with AI' : 'Extract with AI'}
+                    {uploadedFiles.length > 1
+                      ? `Extract ${uploadedFiles.length} Files with AI`
+                      : uploadedFiles.length === 1
+                        ? 'Extract File with AI'
+                        : 'Extract with AI'}
                   </>
                 )}
               </button>
@@ -373,9 +392,12 @@ export function StageExtract({
 
           <ServiceConditionsPanel
             service={service}
+            serviceProvenance={serviceProvenance}
             materialClass={materialClass}
             useCase={useCase}
             onUpdateService={onUpdateService}
+            onConfirmServiceFields={onConfirmServiceFields}
+            onClearAssumedServiceFields={onClearAssumedServiceFields}
           />
         </div>
 
@@ -385,8 +407,8 @@ export function StageExtract({
             <div>
               <h2 className="text-sm font-semibold text-slate-900">Extracted Property Ledger</h2>
               <p className="text-xs text-slate-500">
-                {isUnsupported
-                  ? `Showing ${visibleDefs.length} extracted / reference properties (unsupported material class — no assumed composite ranges)`
+                {isUnsupportedOrMismatch
+                  ? `Showing ${visibleDefs.length} extracted / reference properties (class fit blocked — no assumed ranges)`
                   : `Showing ${visibleDefs.length} properties needed by active ${USE_CASE_LABELS[useCase]} tests`}
               </p>
             </div>
@@ -425,7 +447,7 @@ export function StageExtract({
                   <tr>
                     <td colSpan={5} className="py-8 px-4 text-center text-slate-500">
                       No properties extracted yet. Click <span className="font-medium text-slate-700">Extract with AI</span>{' '}
-                      to pull measured values from your uploaded report, or select a supported material family.
+                      to pull measured values from your uploaded report, or click <span className="font-medium text-slate-700">Show All {PROPERTY_DEFINITIONS.length} Properties</span> to inspect the full property catalog.
                     </td>
                   </tr>
                 )}
@@ -478,6 +500,7 @@ export function StageExtract({
                               aria-label={`Nominal value for ${def.label}`}
                               value={editVal}
                               onChange={(e) => setEditVal(e.target.value)}
+                              onKeyDown={(e) => handleEditKeyDown(e, def.key)}
                               className="w-20 px-1.5 py-1 text-right border border-blue-600 text-xs"
                             />
                           ) : rec.value !== null ? (
@@ -500,6 +523,7 @@ export function StageExtract({
                                 placeholder="min"
                                 value={editMin}
                                 onChange={(e) => setEditMin(e.target.value)}
+                                onKeyDown={(e) => handleEditKeyDown(e, def.key)}
                                 className="w-16 px-1 py-1 text-right border border-slate-300 text-xs"
                               />
                               <span>–</span>
@@ -510,6 +534,7 @@ export function StageExtract({
                                 placeholder="max"
                                 value={editMax}
                                 onChange={(e) => setEditMax(e.target.value)}
+                                onKeyDown={(e) => handleEditKeyDown(e, def.key)}
                                 className="w-16 px-1 py-1 text-right border border-slate-300 text-xs"
                               />
                             </div>
@@ -539,7 +564,7 @@ export function StageExtract({
                               </button>
                             </div>
                           ) : rec.status === 'missing' ? (
-                            isSupportedMaterialClass(materialClass) ? (
+                            isSupportedMaterialClass(materialClass) && classFit.valid ? (
                               <button
                                 type="button"
                                 onClick={() => onApplyAssumed(def.key)}
@@ -550,7 +575,7 @@ export function StageExtract({
                               </button>
                             ) : (
                               <span className="text-[11px] font-mono text-slate-400">
-                                Unsupported class
+                                {isSupportedMaterialClass(materialClass) ? 'Class mismatch' : 'Unsupported class'}
                               </span>
                             )
                           ) : rec.status === 'assumed' ? (
@@ -619,17 +644,24 @@ export function StageExtract({
                                 </div>
                               )}
                               {rec.status === 'missing' && (
-                                <div className="font-mono text-[11px] text-slate-600">
-                                  {isSupportedMaterialClass(materialClass) ? (
-                                    <>
+                                <div className="space-y-1 font-mono text-[11px] text-slate-600">
+                                  <div>
+                                    <span className="text-slate-800 font-semibold">Recommended lab test:</span>{' '}
+                                    {getRecommendedLabTest(def.key)}
+                                  </div>
+                                  {isSupportedMaterialClass(materialClass) && classFit.valid ? (
+                                    <div>
                                       Default labeled assumption if enabled for {MATERIAL_CLASS_LABELS[materialClass]}:{' '}
                                       {formatEngineeringValue(def.defaultAssumedByClass[materialClass].value)} (
                                       {formatEngineeringValue(def.defaultAssumedByClass[materialClass].min)}–
                                       {formatEngineeringValue(def.defaultAssumedByClass[materialClass].max)}{' '}
                                       {def.canonicalUnit}) — {def.defaultAssumedByClass[materialClass].note}
-                                    </>
+                                    </div>
                                   ) : (
-                                    'No default assumed range available for an unsupported material class.'
+                                    <div>
+                                      No default assumed range available while material class is unsupported or
+                                      mismatched.
+                                    </div>
                                   )}
                                 </div>
                               )}

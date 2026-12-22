@@ -3,7 +3,91 @@ import { formatEngineeringValue, formatSignedPercent } from '../engine/simulator
 import {
   CoupledPairResult,
   FailureSimulationResult,
+  SERVICE_FIELD_LABELS,
 } from '../engine/types';
+
+const QUARTER_FRACS = [0, 0.25, 0.5, 0.75, 1.0] as const;
+
+function getPlotHoverIndex(
+  e: React.MouseEvent<SVGSVGElement>,
+  width: number,
+  padLeft: number,
+  plotW: number,
+  length: number,
+): number {
+  const rect = e.currentTarget.getBoundingClientRect();
+  const relX = ((e.clientX - rect.left) / rect.width) * width;
+  const norm = Math.max(0, Math.min(1, (relX - padLeft) / plotW));
+  return Math.round(norm * (length - 1));
+}
+
+function SvgXAxisTicks({
+  minX,
+  maxX,
+  xScale,
+  baselineY,
+  withTickMarks = false,
+}: {
+  minX: number;
+  maxX: number;
+  xScale: (v: number) => number;
+  baselineY: number;
+  withTickMarks?: boolean;
+}) {
+  return (
+    <>
+      {QUARTER_FRACS.map((frac) => {
+        const val = minX + (maxX - minX) * frac;
+        const x = xScale(val);
+        return (
+          <g key={frac}>
+            {withTickMarks && <line x1={x} y1={baselineY} x2={x} y2={baselineY + 4} stroke="#94a3b8" />}
+            <text x={x} y={baselineY + 17} textAnchor="middle" className="fill-slate-500 font-mono text-[10px]">
+              {formatEngineeringValue(val)}
+            </text>
+          </g>
+        );
+      })}
+    </>
+  );
+}
+
+function SvgAxisLabels({
+  padLeft,
+  padTop,
+  plotW,
+  plotH,
+  height,
+  xLabel,
+  yLabel,
+}: {
+  padLeft: number;
+  padTop: number;
+  plotW: number;
+  plotH: number;
+  height: number;
+  xLabel: string;
+  yLabel?: string;
+}) {
+  return (
+    <>
+      <text x={padLeft + plotW / 2} y={height - 6} textAnchor="middle" className="fill-slate-600 text-[11px] font-medium">
+        {xLabel}
+      </text>
+      {yLabel && (
+        <text
+          x={14}
+          y={padTop + plotH / 2}
+          textAnchor="middle"
+          transform={`rotate(-90 14 ${padTop + plotH / 2})`}
+          className="fill-slate-600 text-[11px] font-medium"
+        >
+          {yLabel}
+        </text>
+      )}
+    </>
+  );
+}
 
 export const RampFailureChart = memo(function RampFailureChart({ sim }: { sim: FailureSimulationResult }) {
   const [hoverIdx, setHoverIdx] = useState<number | null>(null);
@@ -14,11 +98,27 @@ export const RampFailureChart = memo(function RampFailureChart({ sim }: { sim: F
   const plotW = width - pad.left - pad.right;
   const plotH = height - pad.top - pad.bottom;
 
+  const isResponseMode = sim.evaluationKind === 'response_below_limit';
+  const thresholdY = sim.rampThresholdY ?? 1.0;
+
   const geom = useMemo(() => {
     if (!sim.evaluable || sim.rampCurve.length === 0) return null;
-    const maxX = Math.max(...sim.rampCurve.map((p) => p.stressor), sim.serviceDemand * 1.1, 1);
-    const maxY = 1.6;
-    const xScale = (v: number) => pad.left + (Math.min(v, maxX) / maxX) * plotW;
+    const minX = sim.rampCurve[0].stressor;
+    const maxX = Math.max(
+      ...sim.rampCurve.map((p) => p.stressor),
+      isResponseMode ? 1 : sim.serviceDemand * 1.1,
+      minX + 1,
+    );
+    const maxY = isResponseMode
+      ? Math.max(
+          thresholdY * 1.55,
+          ...sim.rampCurve.map((p) => p.damageP95),
+          sim.p95Failure * 1.15,
+          25,
+        )
+      : 1.6;
+    const xScale = (v: number) =>
+      pad.left + ((Math.max(minX, Math.min(v, maxX)) - minX) / Math.max(1e-6, maxX - minX)) * plotW;
     const yScale = (v: number) => pad.top + plotH - (Math.min(Math.max(v, 0), maxY) / maxY) * plotH;
 
     const medianPath = sim.rampCurve
@@ -29,18 +129,24 @@ export const RampFailureChart = memo(function RampFailureChart({ sim }: { sim: F
       .reverse()
       .map((p) => `${xScale(p.stressor).toFixed(1)},${yScale(p.damageP05).toFixed(1)}`);
     return {
+      minX,
       maxX,
+      maxY,
       xScale,
       yScale,
       medianPath,
       bandPolygon: [...bandUpper, ...bandLower].join(' '),
-      failY: yScale(1.0),
-      serviceX: xScale(sim.serviceDemand),
-      p50X: xScale(sim.medianFailure),
-      p05X: xScale(sim.p05Failure),
-      p95X: xScale(sim.p95Failure),
+      failY: yScale(thresholdY),
+      serviceX: isResponseMode ? null : xScale(sim.serviceDemand),
+      p50X: isResponseMode
+        ? sim.criticalEnergyJ !== undefined && sim.modeId !== 'impact_repeat_hits'
+          ? xScale(sim.criticalEnergyJ)
+          : null
+        : xScale(sim.medianFailure),
+      p05X: isResponseMode ? null : xScale(sim.p05Failure),
+      p95X: isResponseMode ? null : xScale(sim.p95Failure),
     };
-  }, [sim, pad.left, pad.top, plotW, plotH]);
+  }, [sim, isResponseMode, thresholdY, pad.left, pad.top, plotW, plotH]);
 
   if (!geom) {
     return (
@@ -50,15 +156,17 @@ export const RampFailureChart = memo(function RampFailureChart({ sim }: { sim: F
     );
   }
 
-  const { maxX, xScale, yScale, medianPath, bandPolygon, failY, serviceX, p50X, p05X, p95X } = geom;
+  const { minX, maxX, maxY, xScale, yScale, medianPath, bandPolygon, failY, serviceX, p50X, p05X, p95X } = geom;
   const activePoint = hoverIdx !== null ? sim.rampCurve[hoverIdx] : null;
+  const xLabel = sim.rampXLabel ?? sim.spec.stressorName;
+  const xUnit = sim.rampXUnit ?? sim.spec.stressorUnit;
+  const yLabel = sim.rampYLabel ?? 'Damage Index D';
+  const yTicks = isResponseMode
+    ? [0, maxY * 0.25, maxY * 0.5, maxY * 0.75, maxY]
+    : [0, 0.5, 1.0, 1.5];
 
   const handleMove = (e: React.MouseEvent<SVGSVGElement>) => {
-    const rect = e.currentTarget.getBoundingClientRect();
-    const relX = ((e.clientX - rect.left) / rect.width) * width;
-    const norm = Math.max(0, Math.min(1, (relX - pad.left) / plotW));
-    const idx = Math.round(norm * (sim.rampCurve.length - 1));
-    setHoverIdx(idx);
+    setHoverIdx(getPlotHoverIndex(e, width, pad.left, plotW, sim.rampCurve.length));
   };
 
   return (
@@ -66,18 +174,27 @@ export const RampFailureChart = memo(function RampFailureChart({ sim }: { sim: F
       <div className="flex items-baseline justify-between gap-4 mb-2">
         <div>
           <h4 className="text-sm font-semibold text-slate-900">
-            Stressor Ramp-to-Failure Curve
+            {isResponseMode ? 'EN 1621 Peak Transmitted Force Ramp' : 'Stressor Ramp-to-Failure Curve'}
           </h4>
           <p className="text-xs text-slate-500">
-            Damage index D = Stressor / Limit (90% uncertainty band shaded)
+            {isResponseMode
+              ? `Peak transmitted force (kN) vs ${xLabel.toLowerCase()} against ${formatEngineeringValue(thresholdY, 'kN')} EN 1621 ceiling`
+              : 'Damage index D = Stressor / Limit (90% uncertainty band shaded)'}
           </p>
         </div>
         <div className="font-mono text-xs tabular-nums text-slate-600 text-right">
           {activePoint ? (
-            <span>
-              {sim.spec.stressorSymbol} = {formatEngineeringValue(activePoint.stressor, sim.spec.stressorUnit)} · D ={' '}
-              {activePoint.damageIndex.toFixed(2)}
-            </span>
+            isResponseMode ? (
+              <span>
+                {formatEngineeringValue(activePoint.stressor, xUnit)} →{' '}
+                {formatEngineeringValue(activePoint.damageIndex, 'kN')}
+              </span>
+            ) : (
+              <span>
+                {sim.spec.stressorSymbol} = {formatEngineeringValue(activePoint.stressor, xUnit)} · D ={' '}
+                {activePoint.damageIndex.toFixed(2)}
+              </span>
+            )
           ) : (
             <span>Hover curve to probe</span>
           )}
@@ -93,16 +210,16 @@ export const RampFailureChart = memo(function RampFailureChart({ sim }: { sim: F
         aria-label={`Ramp to failure chart for ${sim.spec.name}`}
       >
         {/* Horizontal grid lines */}
-        {[0, 0.5, 1.0, 1.5].map((tick) => (
-          <g key={tick}>
+        {yTicks.map((tick, idx) => (
+          <g key={idx}>
             <line
               x1={pad.left}
               y1={yScale(tick)}
               x2={width - pad.right}
               y2={yScale(tick)}
-              stroke={tick === 1.0 ? '#be123c' : '#e2e8f0'}
-              strokeWidth={tick === 1.0 ? 1.25 : 1}
-              strokeDasharray={tick === 1.0 ? '4 3' : undefined}
+              stroke={!isResponseMode && tick === 1.0 ? '#be123c' : '#e2e8f0'}
+              strokeWidth={!isResponseMode && tick === 1.0 ? 1.25 : 1}
+              strokeDasharray={!isResponseMode && tick === 1.0 ? '4 3' : undefined}
             />
             <text
               x={pad.left - 8}
@@ -110,12 +227,12 @@ export const RampFailureChart = memo(function RampFailureChart({ sim }: { sim: F
               textAnchor="end"
               className="fill-slate-500 font-mono text-[10px]"
             >
-              {tick.toFixed(1)}
+              {isResponseMode ? formatEngineeringValue(tick) : tick.toFixed(1)}
             </text>
           </g>
         ))}
 
-        {/* Failure zone shading above D = 1 */}
+        {/* Failure zone shading above threshold */}
         <rect
           x={pad.left}
           y={pad.top}
@@ -125,43 +242,70 @@ export const RampFailureChart = memo(function RampFailureChart({ sim }: { sim: F
           opacity={0.55}
         />
 
+        {/* EN 1621 ceiling line for response mode */}
+        {isResponseMode && (
+          <line
+            x1={pad.left}
+            y1={failY}
+            x2={width - pad.right}
+            y2={failY}
+            stroke="#be123c"
+            strokeWidth={1.5}
+            strokeDasharray="4 3"
+          />
+        )}
+
         {/* 90% uncertainty band */}
         <polygon points={bandPolygon} fill="#2563eb" opacity={0.14} />
 
         {/* Median ramp line */}
         <path d={medianPath} fill="none" stroke="#1d4ed8" strokeWidth={2} />
 
-        {/* 90% failure crossing bracket on D = 1 line */}
-        <line x1={p05X} y1={failY} x2={p95X} y2={failY} stroke="#1d4ed8" strokeWidth={3} />
-        <circle cx={p50X} cy={failY} r={4} fill="#1d4ed8" stroke="#ffffff" strokeWidth={1.5} />
+        {/* 90% failure crossing bracket */}
+        {!isResponseMode && p05X !== null && p95X !== null && p50X !== null && (
+          <>
+            <line x1={p05X} y1={failY} x2={p95X} y2={failY} stroke="#1d4ed8" strokeWidth={3} />
+            <circle cx={p50X} cy={failY} r={4} fill="#1d4ed8" stroke="#ffffff" strokeWidth={1.5} />
+          </>
+        )}
+
+        {isResponseMode && p50X !== null && (
+          <circle cx={p50X} cy={failY} r={4} fill="#be123c" stroke="#ffffff" strokeWidth={1.5} />
+        )}
 
         {/* Current Service Demand vertical marker */}
-        <line
-          x1={serviceX}
-          y1={pad.top}
-          x2={serviceX}
-          y2={pad.top + plotH}
-          stroke="#0f172a"
-          strokeWidth={1.25}
-          strokeDasharray="3 3"
-        />
-        <text
-          x={Math.min(width - pad.right - 36, Math.max(pad.left + 36, serviceX))}
-          y={pad.top - 7}
-          textAnchor="middle"
-          className="fill-slate-800 font-mono text-[10px] font-semibold"
-        >
-          Service ({formatEngineeringValue(sim.serviceDemand)})
-        </text>
+        {serviceX !== null && (
+          <>
+            <line
+              x1={serviceX}
+              y1={pad.top}
+              x2={serviceX}
+              y2={pad.top + plotH}
+              stroke="#0f172a"
+              strokeWidth={1.25}
+              strokeDasharray="3 3"
+            />
+            <text
+              x={Math.min(width - pad.right - 36, Math.max(pad.left + 36, serviceX))}
+              y={pad.top - 7}
+              textAnchor="middle"
+              className="fill-slate-800 font-mono text-[10px] font-semibold"
+            >
+              Service ({formatEngineeringValue(sim.serviceDemand)})
+            </text>
+          </>
+        )}
 
         {/* Failure threshold label */}
         <text
           x={width - pad.right - 4}
-          y={failY - 5}
+          y={Math.max(pad.top + 10, failY - 5)}
           textAnchor="end"
           className="fill-rose-700 font-mono text-[10px] font-semibold"
         >
-          Failure D = 1.0
+          {isResponseMode
+            ? `EN 1621 Limit = ${formatEngineeringValue(thresholdY, 'kN')}`
+            : 'Failure D = 1.0'}
         </text>
 
         {/* Interactive crosshair */}
@@ -184,48 +328,16 @@ export const RampFailureChart = memo(function RampFailureChart({ sim }: { sim: F
           </g>
         )}
 
-        {/* X axis ticks */}
-        {[0, 0.25, 0.5, 0.75, 1.0].map((frac) => {
-          const val = maxX * frac;
-          return (
-            <g key={frac}>
-              <line
-                x1={xScale(val)}
-                y1={pad.top + plotH}
-                x2={xScale(val)}
-                y2={pad.top + plotH + 4}
-                stroke="#94a3b8"
-              />
-              <text
-                x={xScale(val)}
-                y={pad.top + plotH + 17}
-                textAnchor="middle"
-                className="fill-slate-500 font-mono text-[10px]"
-              >
-                {formatEngineeringValue(val)}
-              </text>
-            </g>
-          );
-        })}
-
-        {/* Axis labels */}
-        <text
-          x={pad.left + plotW / 2}
-          y={height - 6}
-          textAnchor="middle"
-          className="fill-slate-600 text-[11px] font-medium"
-        >
-          {sim.spec.stressorName} ({sim.spec.stressorUnit})
-        </text>
-        <text
-          x={14}
-          y={pad.top + plotH / 2}
-          textAnchor="middle"
-          transform={`rotate(-90 14 ${pad.top + plotH / 2})`}
-          className="fill-slate-600 text-[11px] font-medium"
-        >
-          Damage Index D
-        </text>
+        <SvgXAxisTicks minX={minX} maxX={maxX} xScale={xScale} baselineY={pad.top + plotH} withTickMarks />
+        <SvgAxisLabels
+          padLeft={pad.left}
+          padTop={pad.top}
+          plotW={plotW}
+          plotH={plotH}
+          height={height}
+          xLabel={`${xLabel} (${xUnit})`}
+          yLabel={isResponseMode ? `${yLabel} (kN)` : yLabel}
+        />
       </svg>
     </div>
   );
@@ -238,14 +350,17 @@ export const MonteCarloHistogram = memo(function MonteCarloHistogram({ sim }: { 
     return null;
   }
 
+  const isResponseMode = sim.evaluationKind === 'response_below_limit';
+  const refLineVal = isResponseMode ? sim.nominalFailureLimit : sim.serviceDemand;
+
   const width = 540;
   const height = 250;
   const pad = { top: 24, right: 24, bottom: 42, left: 50 };
   const plotW = width - pad.left - pad.right;
   const plotH = height - pad.top - pad.bottom;
 
-  const minX = Math.min(sim.histogram[0].binStart, sim.serviceDemand * 0.92);
-  const maxX = Math.max(sim.histogram[sim.histogram.length - 1].binEnd, sim.serviceDemand * 1.05);
+  const minX = Math.min(sim.histogram[0].binStart, refLineVal * 0.92);
+  const maxX = Math.max(sim.histogram[sim.histogram.length - 1].binEnd, refLineVal * 1.06);
   const spanX = Math.max(maxX - minX, 1e-6);
   const maxCount = Math.max(...sim.histogram.map((b) => b.count), 1);
 
@@ -255,7 +370,7 @@ export const MonteCarloHistogram = memo(function MonteCarloHistogram({ sim }: { 
   const p05X = xScale(sim.p05Failure);
   const p50X = xScale(sim.medianFailure);
   const p95X = xScale(sim.p95Failure);
-  const svcX = xScale(sim.serviceDemand);
+  const refX = xScale(refLineVal);
 
   const active = hoverBin !== null ? sim.histogram[hoverBin] : null;
 
@@ -264,7 +379,9 @@ export const MonteCarloHistogram = memo(function MonteCarloHistogram({ sim }: { 
       <div className="flex items-baseline justify-between gap-4 mb-2">
         <div>
           <h4 className="text-sm font-semibold text-slate-900">
-            Failure Threshold Distribution (N = {sim.sampleCount.toLocaleString()})
+            {isResponseMode
+              ? `Peak Transmitted Force Distribution (N = ${sim.sampleCount.toLocaleString()})`
+              : `Failure Threshold Distribution (N = ${sim.sampleCount.toLocaleString()})`}
           </h4>
           <p className="text-xs text-slate-500">
             Seeded Monte Carlo propagation across property uncertainty intervals
@@ -288,7 +405,7 @@ export const MonteCarloHistogram = memo(function MonteCarloHistogram({ sim }: { 
         viewBox={`0 0 ${width} ${height}`}
         className="w-full h-auto select-none"
         role="img"
-        aria-label={`Monte Carlo failure distribution for ${sim.spec.name}`}
+        aria-label={`Monte Carlo distribution for ${sim.spec.name}`}
       >
         {/* 90% confidence interval background highlight */}
         <rect
@@ -306,7 +423,9 @@ export const MonteCarloHistogram = memo(function MonteCarloHistogram({ sim }: { 
           const barW = Math.max(2, x2 - x1 - 1.5);
           const y = yScale(bin.count);
           const h = pad.top + plotH - y;
-          const isBelowService = bin.midpoint <= sim.serviceDemand;
+          const isFailing = isResponseMode
+            ? bin.midpoint >= sim.nominalFailureLimit
+            : bin.midpoint <= sim.serviceDemand;
           return (
             <rect
               key={idx}
@@ -317,7 +436,7 @@ export const MonteCarloHistogram = memo(function MonteCarloHistogram({ sim }: { 
               fill={
                 hoverBin === idx
                   ? '#1e40af'
-                  : isBelowService
+                  : isFailing
                     ? '#e11d48'
                     : '#3b82f6'
               }
@@ -352,52 +471,41 @@ export const MonteCarloHistogram = memo(function MonteCarloHistogram({ sim }: { 
           P95
         </text>
 
-        {/* Service demand line */}
-        {svcX >= pad.left && svcX <= width - pad.right && (
+        {/* Reference threshold line */}
+        {refX >= pad.left && refX <= width - pad.right && (
           <g>
             <line
-              x1={svcX}
+              x1={refX}
               y1={pad.top}
-              x2={svcX}
+              x2={refX}
               y2={pad.top + plotH}
-              stroke="#0f172a"
+              stroke={isResponseMode ? '#be123c' : '#0f172a'}
               strokeWidth={1.5}
               strokeDasharray="4 3"
             />
             <text
-              x={Math.min(width - pad.right - 4, Math.max(pad.left + 4, svcX + 4))}
+              x={Math.min(width - pad.right - 4, Math.max(pad.left + 4, refX + 4))}
               y={pad.top + 14}
-              className="fill-slate-900 font-mono text-[10px] font-semibold"
+              className={`${isResponseMode ? 'fill-rose-700' : 'fill-slate-900'} font-mono text-[10px] font-semibold`}
             >
-              Service
+              {isResponseMode ? 'EN 1621 Limit' : 'Service'}
             </text>
           </g>
         )}
 
-        {/* X axis ticks */}
-        {[0, 0.25, 0.5, 0.75, 1].map((frac) => {
-          const v = minX + spanX * frac;
-          return (
-            <text
-              key={frac}
-              x={xScale(v)}
-              y={pad.top + plotH + 17}
-              textAnchor="middle"
-              className="fill-slate-500 font-mono text-[10px]"
-            >
-              {formatEngineeringValue(v)}
-            </text>
-          );
-        })}
-
-        <text
-          x={pad.left + plotW / 2}
-          y={height - 6}
-          textAnchor="middle"
-          className="fill-slate-600 text-[11px] font-medium"
-        >
-          Failure Limit ({sim.spec.stressorUnit}) — Red bars fall below service demand
-        </text>
+        <SvgXAxisTicks minX={minX} maxX={minX + spanX} xScale={xScale} baselineY={pad.top + plotH} />
+        <SvgAxisLabels
+          padLeft={pad.left}
+          padTop={pad.top}
+          plotW={plotW}
+          plotH={plotH}
+          height={height}
+          xLabel={
+            isResponseMode
+              ? `Peak Transmitted Force (${sim.spec.stressorUnit}) — Red bars exceed EN 1621 limit`
+              : `Failure Limit (${sim.spec.stressorUnit}) — Red bars fall below service demand`
+          }
+        />
       </svg>
     </div>
   );
@@ -412,13 +520,16 @@ export const SensitivityTornadoChart = memo(function SensitivityTornadoChart({ s
     );
   }
 
+  const isResponseMode = sim.evaluationKind === 'response_below_limit';
+  const nominalVal = isResponseMode ? sim.serviceDemand : sim.nominalFailureLimit;
+
   const minVal = Math.min(
     ...sim.sensitivities.flatMap((s) => [s.failureAtLow, s.failureAtHigh]),
-    sim.nominalFailureLimit,
+    nominalVal,
   );
   const maxVal = Math.max(
     ...sim.sensitivities.flatMap((s) => [s.failureAtLow, s.failureAtHigh]),
-    sim.nominalFailureLimit,
+    nominalVal,
   );
   const span = Math.max(maxVal - minVal, 1e-6);
 
@@ -430,11 +541,13 @@ export const SensitivityTornadoChart = memo(function SensitivityTornadoChart({ s
             One-At-a-Time (OAT) Property Sensitivity Ranking
           </h4>
           <p className="text-xs text-slate-500">
-            Shift in {sim.spec.shortName} failure limit when each property sweeps from its lower to upper uncertainty bound
+            {isResponseMode
+              ? `Shift in ${sim.spec.shortName} transmitted force (kN) across each property's uncertainty bound`
+              : `Shift in ${sim.spec.shortName} failure limit when each property sweeps from its lower to upper uncertainty bound`}
           </p>
         </div>
         <span className="font-mono text-xs text-slate-600 tabular-nums">
-          Nominal: {formatEngineeringValue(sim.nominalFailureLimit, sim.spec.stressorUnit)}
+          Nominal: {formatEngineeringValue(nominalVal, sim.spec.stressorUnit)}
         </span>
       </div>
 
@@ -444,7 +557,7 @@ export const SensitivityTornadoChart = memo(function SensitivityTornadoChart({ s
           const hi = Math.max(s.failureAtLow, s.failureAtHigh);
           const leftPct = ((lo - minVal) / span) * 100;
           const widthPct = Math.max(2, ((hi - lo) / span) * 100);
-          const nomPct = ((sim.nominalFailureLimit - minVal) / span) * 100;
+          const nomPct = ((nominalVal - minVal) / span) * 100;
 
           return (
             <div key={s.propertyKey} className="grid grid-cols-12 items-center gap-3 text-xs">
@@ -492,11 +605,13 @@ export const CoupledEnvelopeChart = memo(function CoupledEnvelopeChart({ pair }:
   const plotW = width - pad.left - pad.right;
   const plotH = height - pad.top - pad.bottom;
 
+  const isCeilingMode = pair.limitDirection === 'below_ceiling' && pair.ceilingY !== undefined;
+
   const geom = useMemo(() => {
     if (!pair.evaluable || pair.envelope.length === 0) return null;
     const minX = pair.envelope[0].x;
     const maxX = Math.max(pair.xMax, pair.envelope[pair.envelope.length - 1].x, pair.operatingPoint.x * 1.05);
-    const maxY = Math.max(pair.yMax, pair.operatingPoint.y * 1.15, 10);
+    const maxY = Math.max(pair.yMax, pair.operatingPoint.y * 1.15, (pair.ceilingY ?? 0) * 1.3, 10);
 
     const xScale = (v: number) =>
       pad.left + ((Math.max(minX, Math.min(maxX, v)) - minX) / Math.max(1e-6, maxX - minX)) * plotW;
@@ -506,7 +621,7 @@ export const CoupledEnvelopeChart = memo(function CoupledEnvelopeChart({ pair }:
       .map((pt, i) => `${i === 0 ? 'M' : 'L'} ${xScale(pt.x).toFixed(1)} ${yScale(pt.yNominal).toFixed(1)}`)
       .join(' ');
     const consPath = pair.envelope
-      .map((pt, i) => `${i === 0 ? 'M' : 'L'} ${xScale(pt.x).toFixed(1)} ${yScale(pt.yConservative).toFixed(1)}`)
+      .map((pt, i) => `${i === 0 ? 'M' : 'L'} ${xScale(pt.x).toFixed(1)} ${yScale(isCeilingMode ? pt.yOptimistic : pt.yConservative).toFixed(1)}`)
       .join(' ');
     const safeArea = [
       ...pair.envelope.map((pt) => `${xScale(pt.x).toFixed(1)},${yScale(pt.yNominal).toFixed(1)}`),
@@ -530,31 +645,40 @@ export const CoupledEnvelopeChart = memo(function CoupledEnvelopeChart({ pair }:
       consPath,
       safeArea,
       bandPolygon,
+      ceilingPxY: pair.ceilingY !== undefined ? yScale(pair.ceilingY) : null,
       opX: xScale(pair.operatingPoint.x),
       opY: yScale(pair.operatingPoint.y),
     };
-  }, [pair, pad.left, pad.top, plotW, plotH]);
+  }, [pair, isCeilingMode, pad.left, pad.top, plotW, plotH]);
 
   if (!geom) {
+    const missingSvc = (pair.missingServiceFields ?? []).map((f) => SERVICE_FIELD_LABELS[f]);
+    const unconfSvc = (pair.unconfirmedServiceFields ?? []).map((f) => SERVICE_FIELD_LABELS[f]);
     return (
       <div className="bg-white border border-slate-200 p-4">
         <h4 className="text-sm font-semibold text-slate-900">{pair.title}</h4>
         <p className="text-xs text-slate-500 mt-1">{pair.subtitle}</p>
         <div className="mt-4 p-4 bg-slate-50 border border-slate-200 text-xs text-slate-600 font-mono">
-          ○ Unassessable — missing required inputs: {pair.missingInputKeys.join(', ')}
+          {pair.status === 'not_assessed'
+            ? `○ Not Assessed — ${
+                [
+                  missingSvc.length > 0 ? `missing service condition(s): ${missingSvc.join(', ')}` : '',
+                  unconfSvc.length > 0 ? `unconfirmed assumed condition(s): ${unconfSvc.join(', ')}` : '',
+                ]
+                  .filter(Boolean)
+                  .join('; ')
+              }`
+            : `○ Unassessable — missing required inputs: ${pair.missingInputKeys.join(', ')}`}
         </div>
       </div>
     );
   }
 
-  const { minX, maxX, maxY, xScale, yScale, nomPath, consPath, safeArea, bandPolygon, opX, opY } = geom;
+  const { minX, maxX, maxY, xScale, yScale, nomPath, consPath, safeArea, bandPolygon, ceilingPxY, opX, opY } = geom;
   const active = hoverIdx !== null ? pair.envelope[hoverIdx] : null;
 
   const handleMove = (e: React.MouseEvent<SVGSVGElement>) => {
-    const rect = e.currentTarget.getBoundingClientRect();
-    const relX = ((e.clientX - rect.left) / rect.width) * width;
-    const norm = Math.max(0, Math.min(1, (relX - pad.left) / plotW));
-    setHoverIdx(Math.round(norm * (pair.envelope.length - 1)));
+    setHoverIdx(getPlotHoverIndex(e, width, pad.left, plotW, pair.envelope.length));
   };
 
   return (
@@ -619,11 +743,51 @@ export const CoupledEnvelopeChart = memo(function CoupledEnvelopeChart({ pair }:
           </g>
         ))}
 
-        {/* Safe region fill & uncertainty envelope */}
-        <polygon points={safeArea} fill="#10b981" opacity={0.08} />
+        {/* Safe / fail zone fill */}
+        {isCeilingMode && ceilingPxY !== null ? (
+          <>
+            <rect
+              x={pad.left}
+              y={ceilingPxY}
+              width={plotW}
+              height={Math.max(0, pad.top + plotH - ceilingPxY)}
+              fill="#10b981"
+              opacity={0.07}
+            />
+            <rect
+              x={pad.left}
+              y={pad.top}
+              width={plotW}
+              height={Math.max(0, ceilingPxY - pad.top)}
+              fill="#fff1f2"
+              opacity={0.55}
+            />
+            <line
+              x1={pad.left}
+              y1={ceilingPxY}
+              x2={width - pad.right}
+              y2={ceilingPxY}
+              stroke="#be123c"
+              strokeWidth={1.5}
+              strokeDasharray="4 3"
+            />
+            <text
+              x={width - pad.right - 4}
+              y={Math.max(pad.top + 10, ceilingPxY - 5)}
+              textAnchor="end"
+              className="fill-rose-700 font-mono text-[10px] font-semibold"
+            >
+              EN 1621 Limit ({formatEngineeringValue(pair.ceilingY!, pair.yUnit)})
+            </text>
+          </>
+        ) : (
+          <polygon points={safeArea} fill="#10b981" opacity={0.08} />
+        )}
+
+        {/* Uncertainty envelope */}
         <polygon points={bandPolygon} fill="#2563eb" opacity={0.14} />
 
-        {/* Conservative & Nominal envelopes */}
+        {/* Conservative & Nominal curves */}
         <path d={consPath} fill="none" stroke="#64748b" strokeWidth={1.25} strokeDasharray="4 3" />
         <path d={nomPath} fill="none" stroke="#1d4ed8" strokeWidth={2} />
 
@@ -654,46 +818,23 @@ export const CoupledEnvelopeChart = memo(function CoupledEnvelopeChart({ pair }:
           strokeWidth={1.75}
         />
         <text
-          x={Math.min(width - pad.right - 65, opX + 8)}
+          x={Math.min(width - pad.right - 70, opX + 8)}
           y={Math.max(pad.top + 12, opY - 6)}
           className="fill-slate-900 font-mono text-[10px] font-semibold"
         >
-          Operating Pt
+          {isCeilingMode ? 'Worst Case' : 'Operating Pt'}
         </text>
 
-        {/* X ticks */}
-        {[0, 0.25, 0.5, 0.75, 1.0].map((f) => {
-          const val = minX + (maxX - minX) * f;
-          return (
-            <text
-              key={f}
-              x={xScale(val)}
-              y={pad.top + plotH + 17}
-              textAnchor="middle"
-              className="fill-slate-500 font-mono text-[10px]"
-            >
-              {formatEngineeringValue(val)}
-            </text>
-          );
-        })}
-
-        <text
-          x={pad.left + plotW / 2}
-          y={height - 6}
-          textAnchor="middle"
-          className="fill-slate-600 text-[11px] font-medium"
-        >
-          {pair.xLabel} ({pair.xUnit})
-        </text>
-        <text
-          x={14}
-          y={pad.top + plotH / 2}
-          textAnchor="middle"
-          transform={`rotate(-90 14 ${pad.top + plotH / 2})`}
-          className="fill-slate-600 text-[11px] font-medium"
-        >
-          {pair.yLabel} ({pair.yUnit})
-        </text>
+        <SvgXAxisTicks minX={minX} maxX={maxX} xScale={xScale} baselineY={pad.top + plotH} />
+        <SvgAxisLabels
+          padLeft={pad.left}
+          padTop={pad.top}
+          plotW={plotW}
+          plotH={plotH}
+          height={height}
+          xLabel={`${pair.xLabel} (${pair.xUnit})`}
+          yLabel={`${pair.yLabel} (${pair.yUnit})`}
+        />
       </svg>
     </div>
   );

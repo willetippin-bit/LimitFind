@@ -67,7 +67,7 @@ export function BenchmarksView({ onLoadBenchmarkPreset }: BenchmarksViewProps) {
             id: 'microcell-pu45',
             title: 'MicroCell-PU45 (Impact Foam)',
             ref: 'Gibson & Ashby Cellular Solids · ASTM D3574 / EN 1621',
-            note: 'Verifies 4.78 MPa modulus retention, plateau impact absorption (~50 J), cold T_g stiffening, and multi-strike degradation.',
+            note: 'Verifies 4.78 MPa modulus retention, EN 1621-1 peak transmitted force (19.5 kN at 42 J ambient; 29.8 kN at −20 °C), and multi-strike degradation.',
           },
         ].map((card) => (
           <div key={card.id} className="bg-white border border-slate-200 p-4 flex flex-col justify-between gap-3">

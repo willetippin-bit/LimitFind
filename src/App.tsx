@@ -1,8 +1,11 @@
+import { useMemo } from 'react';
 import { BenchmarksView } from './components/BenchmarksView';
 import { StageExtract } from './components/StageExtract';
 import { StageReport } from './components/StageReport';
 import { StageScreen } from './components/StageScreen';
 import { StageSimulate } from './components/StageSimulate';
+import { formatSourceFileList } from './engine/fileUpload';
+import { PROPERTY_DEFINITIONS } from './engine/types';
 import { ActiveTab, useAnalysisWorkspace } from './hooks/useAnalysisWorkspace';
 
 const NAV_ITEMS: { id: ActiveTab; label: string }[] = [
@@ -17,6 +20,7 @@ export default function App() {
   const {
     state,
     dispatch,
+    classFit,
     screening,
     simulations,
     coupledPairs,
@@ -25,8 +29,16 @@ export default function App() {
     handleGenerateExplanation,
   } = useAnalysisWorkspace();
 
+  const extractedCount = useMemo(
+    () => PROPERTY_DEFINITIONS.filter((d) => state.properties[d.key].status === 'extracted').length,
+    [state.properties],
+  );
+
   const handleRunBatteryCTA = () => {
-    const firstActive = screening.find((s) => s.selection.included && s.evaluable) ?? screening[0];
+    const firstActive =
+      screening.find((s) => s.selection.included && s.evaluable && s.status !== 'inactive') ??
+      screening.find((s) => s.selection.included) ??
+      screening[0];
     if (firstActive) {
       dispatch({ type: 'SELECT_MODE', modeId: firstActive.modeId, targetTab: 'simulate' });
     } else {
@@ -90,10 +102,12 @@ export default function App() {
             materialName={state.materialName}
             materialClass={state.materialClass}
             useCase={state.useCase}
+            classFit={classFit}
             reportText={state.reportText}
-            uploadedFile={state.uploadedFile}
+            uploadedFiles={state.uploadedFiles}
             properties={state.properties}
             service={state.service}
+            serviceProvenance={state.serviceProvenance}
             screening={screening}
             extracting={state.extracting}
             extractError={state.extractError}
@@ -102,10 +116,9 @@ export default function App() {
             onChangeMaterialClass={(materialClass) => dispatch({ type: 'SET_MATERIAL_CLASS', materialClass })}
             onChangeUseCase={(useCase) => dispatch({ type: 'SET_USE_CASE', useCase })}
             onChangeReportText={(text) => dispatch({ type: 'SET_REPORT_TEXT', text })}
-            onFileLoaded={(file, extractedText) =>
-              dispatch({ type: 'SET_UPLOADED_FILE', file, extractedText })
-            }
-            onFileRemoved={() => dispatch({ type: 'SET_UPLOADED_FILE', file: null })}
+            onFilesLoaded={(files) => dispatch({ type: 'ADD_UPLOADED_FILES', files })}
+            onFileRemoved={(fileId) => dispatch({ type: 'REMOVE_UPLOADED_FILE', fileId })}
+            onClearInput={() => dispatch({ type: 'CLEAR_WORKSPACE_INPUT' })}
             onFileError={(error) => dispatch({ type: 'SET_EXTRACT_ERROR', error })}
             onExtractWithAI={handleExtractWithAI}
             onApplyAssumed={(key) => dispatch({ type: 'APPLY_ASSUMED', keys: [key] })}
@@ -114,6 +127,8 @@ export default function App() {
               dispatch({ type: 'UPDATE_PROPERTY_NUMERIC', key, value, min, max })
             }
             onUpdateService={(patch) => dispatch({ type: 'UPDATE_SERVICE', patch })}
+            onConfirmServiceFields={(keys) => dispatch({ type: 'CONFIRM_SERVICE_FIELDS', keys })}
+            onClearAssumedServiceFields={() => dispatch({ type: 'CLEAR_ASSUMED_SERVICE_FIELDS' })}
             onAdvanceToScreen={() => dispatch({ type: 'SET_TAB', tab: 'screen' })}
           />
         )}
@@ -123,6 +138,8 @@ export default function App() {
             materialName={state.materialName}
             materialClass={state.materialClass}
             useCase={state.useCase}
+            classFit={classFit}
+            extractedCount={extractedCount}
             screening={screening}
             hasOverrides={Object.keys(state.modeOverrides).length > 0}
             onChangeMaterialClass={(materialClass) => dispatch({ type: 'SET_MATERIAL_CLASS', materialClass })}
@@ -132,6 +149,8 @@ export default function App() {
             }
             onResetOverrides={() => dispatch({ type: 'RESET_OVERRIDES' })}
             onApplyAssumedForKeys={(keys) => dispatch({ type: 'APPLY_ASSUMED', keys })}
+            onConfirmServiceFields={(keys) => dispatch({ type: 'CONFIRM_SERVICE_FIELDS', keys })}
+            onGoToExtract={() => dispatch({ type: 'SET_TAB', tab: 'extract' })}
             onInspectSimulation={(modeId) =>
               dispatch({ type: 'SELECT_MODE', modeId, targetTab: 'simulate' })
             }
@@ -142,12 +161,15 @@ export default function App() {
           <StageSimulate
             materialName={state.materialName}
             materialClass={state.materialClass}
+            classFit={classFit}
             screening={screening}
             simulations={simulations}
             coupledPairs={coupledPairs}
             selectedModeId={selectedModeId}
             onSelectMode={(modeId) => dispatch({ type: 'SELECT_MODE', modeId })}
             onApplyAssumedForKeys={(keys) => dispatch({ type: 'APPLY_ASSUMED', keys })}
+            onConfirmServiceFields={(keys) => dispatch({ type: 'CONFIRM_SERVICE_FIELDS', keys })}
+            onGoToExtract={() => dispatch({ type: 'SET_TAB', tab: 'extract' })}
             onGoToReport={() => dispatch({ type: 'SET_TAB', tab: 'report' })}
           />
         )}
@@ -158,7 +180,11 @@ export default function App() {
             classification={state.classification}
             materialClass={state.materialClass}
             useCase={state.useCase}
+            classFit={classFit}
+            sourceFileName={formatSourceFileList(state.uploadedFiles)}
+            hasReportText={state.reportText.trim().length > 0}
             service={state.service}
+            serviceProvenance={state.serviceProvenance}
             properties={state.properties}
             screening={screening}
             simulations={simulations}

@@ -4,21 +4,26 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { GoogleGenAI } from '@google/genai';
+import {
+  ALL_FAILURE_MODE_IDS,
+  MATERIAL_CLASS_LABELS,
+  PROPERTY_DEFINITIONS,
+  USE_CASE_LABELS,
+} from './src/engine/types.ts';
+import {
+  ALLOWED_BINARY_MIME_TYPES,
+  MAX_REPORT_TEXT_CHARS,
+  MAX_TOTAL_UPLOAD_BYTES,
+  MAX_UPLOAD_BYTES,
+  MAX_UPLOAD_FILES,
+  sanitizeFilename,
+} from './src/engine/fileUpload.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 const MODEL_NAME = 'gemini-helium';
-const MAX_UPLOAD_BYTES = 10 * 1024 * 1024;
 const MAX_BASE64_CHARS = Math.ceil((MAX_UPLOAD_BYTES * 4) / 3) + 1024;
-const MAX_REPORT_TEXT_CHARS = 120_000;
-
-const ALLOWED_ATTACHMENT_MIMES = new Set([
-  'application/pdf',
-  'image/png',
-  'image/jpeg',
-  'image/webp',
-]);
 
 let cachedClient: { apiKey: string; client: GoogleGenAI } | null = null;
 
@@ -95,12 +100,6 @@ async function withRetry<T>(fn: () => Promise<T>, maxRetries = 2): Promise<T> {
   }
 }
 
-function sanitizeAttachmentName(name: unknown): string {
-  if (typeof name !== 'string') return 'uploaded-document';
-  const cleaned = name.replace(/^.*[\\/]/, '').replace(/[\u0000-\u001f<>:"|?*]/g, '_').trim();
-  return cleaned.slice(0, 120) || 'uploaded-document';
-}
-
 function verifyMagicBytes(mimeType: string, buf: Buffer): boolean {
   if (buf.length < 12) return false;
   switch (mimeType) {
@@ -125,6 +124,7 @@ interface ValidatedAttachment {
   name: string;
   mimeType: string;
   dataBase64: string;
+  decodedBytes: number;
   blockType: 'document' | 'image';
 }
 
@@ -134,7 +134,7 @@ function validateAttachmentPayload(raw: unknown): { ok: true; value: ValidatedAt
   }
   const obj = raw as Record<string, unknown>;
   const mimeType = typeof obj.mimeType === 'string' ? obj.mimeType.trim().toLowerCase() : '';
-  if (!ALLOWED_ATTACHMENT_MIMES.has(mimeType)) {
+  if (!ALLOWED_BINARY_MIME_TYPES.has(mimeType)) {
     return {
       ok: false,
       error: `Unsupported attachment MIME type "${mimeType || 'unknown'}". Allowed types: PDF, PNG, JPEG, WebP.`,
@@ -145,7 +145,7 @@ function validateAttachmentPayload(raw: unknown): { ok: true; value: ValidatedAt
   if (!rawBase64 || rawBase64.length > MAX_BASE64_CHARS) {
     return {
       ok: false,
-      error: 'Uploaded file is empty or exceeds the 10 MB maximum size limit.',
+      error: 'Uploaded file is empty or exceeds the 10 MB maximum per-file size limit.',
     };
   }
   if (!/^[A-Za-z0-9+/]+=*$/.test(rawBase64)) {
@@ -154,7 +154,7 @@ function validateAttachmentPayload(raw: unknown): { ok: true; value: ValidatedAt
 
   const decoded = Buffer.from(rawBase64, 'base64');
   if (decoded.length === 0 || decoded.length > MAX_UPLOAD_BYTES) {
-    return { ok: false, error: 'Uploaded file exceeds the 10 MB maximum size limit.' };
+    return { ok: false, error: 'Uploaded file exceeds the 10 MB maximum per-file size limit.' };
   }
   if (!verifyMagicBytes(mimeType, decoded)) {
     return {
@@ -166,58 +166,19 @@ function validateAttachmentPayload(raw: unknown): { ok: true; value: ValidatedAt
   return {
     ok: true,
     value: {
-      name: sanitizeAttachmentName(obj.name),
+      name: typeof obj.name === 'string' ? sanitizeFilename(obj.name) : 'uploaded-document',
       mimeType,
       dataBase64: rawBase64,
+      decodedBytes: decoded.length,
       blockType: mimeType === 'application/pdf' ? 'document' : 'image',
     },
   };
 }
 
-const VALID_PROPERTY_KEYS = [
-  'melting_point',
-  'max_service_temp',
-  'glass_transition_temp',
-  'density',
-  'youngs_modulus',
-  'poissons_ratio',
-  'yield_strength',
-  'uts',
-  'fracture_toughness',
-  'plateau_stress',
-  'densification_strain',
-  'compression_set',
-  'thermal_conductivity',
-  'thermal_expansion',
-  'fatigue_limit',
-  'basquin_exponent',
-  'creep_activation_energy',
-  'creep_exponent',
-  'creep_prefactor',
-  'dpa_swelling_threshold',
-  'corrosion_rate_ref',
-  'ilss',
-  'oxidation_rate_kp',
-  'dielectric_strength',
-];
-
-const VALID_MODE_IDS = [
-  'overheating',
-  'thermal_shock',
-  'thermal_expansion_mismatch',
-  'yield_fracture',
-  'buckling',
-  'interlaminar_delamination',
-  'fatigue',
-  'creep',
-  'corrosion',
-  'oxidation_ablation',
-  'radiation_damage',
-  'dielectric_breakdown',
-  'impact_energy',
-  'impact_thermal_window',
-  'impact_repeat_hits',
-];
+const VALID_PROPERTY_KEYS = PROPERTY_DEFINITIONS.map((def) => def.key);
+const VALID_MATERIAL_CLASSES = Object.keys(MATERIAL_CLASS_LABELS);
+const VALID_USE_CASES = Object.keys(USE_CASE_LABELS);
+const VALID_MODE_IDS = [...ALL_FAILURE_MODE_IDS];
 
 const PROPERTY_UNIT_GUIDE = `Canonical property keys and preferred units:
 - melting_point (K or °C)
@@ -251,35 +212,13 @@ const EXTRACTION_SCHEMA = {
     materialName: { type: 'string', description: 'Material designation or name from the report.' },
     materialClass: {
       type: 'string',
-      enum: [
-        'austenitic_steel',
-        'refractory_metal',
-        'titanium_alloy',
-        'ceramic_composite',
-        'metallic_glass',
-        'polymer_composite',
-        'dielectric_ceramic',
-        'elastomer',
-        'polymer_foam',
-        'general_structural',
-        'unsupported',
-      ],
+      enum: VALID_MATERIAL_CLASSES,
       description:
-        'Material family inferred from the report composition. Use "elastomer" for rubbers/TPU/viscoelastic solid polymers, "polymer_foam" for cellular/PU/EVA/EPP/EPS foams, and "unsupported" if the material does not fit any supported engineering class (never guess composite or steel for an unrecognized material).',
+        'Material family inferred from the report composition. Use "elastomer" for rubbers/TPU/viscoelastic solid polymers, "polymer_foam" for cellular/PU/EVA/EPP/EPS foams, and "unsupported" for aerogels, xerogels, cryogels, porous ceramics, ceramic fiber blankets, hydrogels, or any material that does not genuinely fit the listed dense/polymer classes (NEVER force an aerogel or porous insulation into ceramic_composite).',
     },
     useCase: {
       type: 'string',
-      enum: [
-        'hypersonic_thermal',
-        'nuclear_fusion',
-        'aerospace_structural',
-        'marine_pressure',
-        'high_voltage_electronics',
-        'cryogenic_vessel',
-        'industrial_chemical',
-        'impact_protection',
-        'general_mechanical',
-      ],
+      enum: VALID_USE_CASES,
       description: 'Intended engineering application / service environment described in the report.',
     },
     documentExcerpt: {
@@ -303,6 +242,10 @@ const EXTRACTION_SCHEMA = {
           sourceSentence: {
             type: 'string',
             description: 'Exact verbatim sentence or table row copied from the input report/document containing this value.',
+          },
+          sourceFileName: {
+            type: 'string',
+            description: 'Exact filename of the uploaded source document or text file containing this value, when files are attached.',
           },
         },
         required: ['key', 'value', 'unit', 'sourceSentence'],
@@ -346,6 +289,7 @@ const EXTRACTION_SCHEMA = {
         impactTempMinK: { type: 'number' },
         impactTempMaxK: { type: 'number' },
         impactRepeatCount: { type: 'number' },
+        impactForceLimitKN: { type: 'number' },
       },
     },
   },
@@ -417,7 +361,7 @@ async function runStructuredInteraction(params: {
 async function startServer() {
   const app = express();
   const standardJson = express.json({ limit: '1mb' });
-  const extractJson = express.json({ limit: '16mb' });
+  const extractJson = express.json({ limit: '32mb' });
 
   app.get('/api/health', (_req, res) => {
     res.json({ status: 'ok', model: MODEL_NAME });
@@ -430,46 +374,79 @@ async function startServer() {
           ? req.body.reportText.trim().slice(0, MAX_REPORT_TEXT_CHARS)
           : '';
 
-      let validatedAttachment: ValidatedAttachment | null = null;
-      if (req.body?.attachment !== undefined && req.body?.attachment !== null) {
-        const check = validateAttachmentPayload(req.body.attachment);
+      // Support both new `attachments: [...]` array and legacy single `attachment`
+      const rawAttachments: unknown[] = Array.isArray(req.body?.attachments)
+        ? req.body.attachments
+        : req.body?.attachment !== undefined && req.body?.attachment !== null
+          ? [req.body.attachment]
+          : [];
+
+      if (rawAttachments.length > MAX_UPLOAD_FILES) {
+        res.status(400).json({
+          error: `Up to ${MAX_UPLOAD_FILES} files can be attached per extraction request.`,
+        });
+        return;
+      }
+
+      const validatedAttachments: ValidatedAttachment[] = [];
+      let totalBinaryBytes = 0;
+      for (const rawAtt of rawAttachments) {
+        const check = validateAttachmentPayload(rawAtt);
         if (!check.ok) {
           res.status(400).json({ error: check.error });
           return;
         }
-        validatedAttachment = check.value;
+        totalBinaryBytes += check.value.decodedBytes;
+        if (totalBinaryBytes > MAX_TOTAL_UPLOAD_BYTES) {
+          res.status(413).json({
+            error: 'Combined uploaded PDF/image files exceed the 20 MB total server limit.',
+          });
+          return;
+        }
+        validatedAttachments.push(check.value);
       }
 
-      if (!validatedAttachment && reportText.length < 25) {
+      if (validatedAttachments.length === 0 && reportText.length < 25) {
         res.status(400).json({
           error:
-            'Upload a material datasheet (PDF, image, or text file) or paste at least 25 characters of report text.',
+            'Upload one or more material datasheets (PDF, image, or text files) or paste at least 25 characters of report text.',
         });
         return;
       }
 
       const systemInstruction =
-        'You are a strict engineering data extraction parser. Extract ONLY physical material properties explicitly stated with numbers in the provided material report or uploaded datasheet document/image. For every property, return the exact numeric value and exact unit as printed in the source (do NOT silently rescale numbers), and copy the exact verbatim sourceSentence (or table row) containing that number. NEVER invent, interpolate, or silently fill missing properties—omit any property not explicitly reported. Never invent physics equations. Classify materialClass accurately ("polymer_foam" for cellular/PU/EVA/EPP/EPS foams, "elastomer" for rubbers/TPU/viscoelastic elastomers, or "unsupported" if the material does not genuinely fit any listed engineering class—never force an unsupported material into ceramic_composite or general_structural). Only populate suggestedServiceConditions fields that are explicitly mentioned in the report.';
+        'You are a strict engineering data extraction parser. Extract ONLY physical material properties explicitly stated with numbers and matching physical units in the provided material report(s) or uploaded datasheet document(s)/image(s). When multiple files are provided, synthesize all explicitly reported properties for the material across every file and record the exact sourceFileName for each extracted property. NEVER extract test parameters such as crosshead speed (mm/min), specimen dimensions (mm), or test durations (h) as strength (MPa) or modulus (GPa). For every property, return the exact numeric value and exact unit as printed in the source (do NOT silently rescale numbers), and copy the exact verbatim sourceSentence (or table row) containing that number and unit. NEVER invent, interpolate, or silently fill missing properties—omit any property not explicitly reported. Never invent physics equations. Classify materialClass accurately ("polymer_foam" for cellular/PU/EVA/EPP/EPS foams, "elastomer" for rubbers/TPU/viscoelastic elastomers, and "unsupported" for aerogels, xerogels, cryogels, porous ceramics, ceramic fiber blankets, hydrogels, or any material that does not genuinely fit a listed dense engineering class—NEVER force an aerogel into ceramic_composite). Only populate suggestedServiceConditions fields that are explicitly mentioned in the reports.';
 
-      const textPrompt = validatedAttachment
-        ? `Extract explicit material properties, material class, intended use case, and applicable failure modes from the attached file "${validatedAttachment.name}"${
-            reportText ? ` and these supplemental notes:\n\n---\n${reportText}\n---` : '.'
-          }\n\nAlso include a brief verbatim documentExcerpt capturing the key technical sentences/rows used.\n\n${PROPERTY_UNIT_GUIDE}`
-        : `Extract explicit material properties, material class, intended use case, and applicable failure modes from this report:\n\n---\n${reportText}\n---\n\n${PROPERTY_UNIT_GUIDE}`;
+      const fileListLabel = validatedAttachments.map((a) => `"${a.name}"`).join(', ');
+      const textPrompt =
+        validatedAttachments.length > 0
+          ? `Extract explicit material properties, material class, intended use case, and applicable failure modes across the attached ${
+              validatedAttachments.length === 1 ? `file ${fileListLabel}` : `${validatedAttachments.length} files (${fileListLabel})`
+            }${
+              reportText ? ` and the following text report(s) / notes:\n\n---\n${reportText}\n---` : '.'
+            }\n\nFor each extracted property, include the exact sourceFileName it came from and copy the verbatim sourceSentence. Also include a brief verbatim documentExcerpt capturing the key technical sentences/rows used.\n\n${PROPERTY_UNIT_GUIDE}`
+          : `Extract explicit material properties, material class, intended use case, and applicable failure modes from the following report(s):\n\n---\n${reportText}\n---\n\nIf multiple "=== Source File: ... ===" sections are present, record the exact sourceFileName for each extracted property.\n\n${PROPERTY_UNIT_GUIDE}`;
 
-      const input = validatedAttachment
-        ? [
-            {
-              type: validatedAttachment.blockType,
-              mime_type: validatedAttachment.mimeType,
-              data: validatedAttachment.dataBase64,
-            },
-            {
-              type: 'text' as const,
-              text: textPrompt,
-            },
-          ]
-        : textPrompt;
+      const input =
+        validatedAttachments.length > 0
+          ? [
+              ...validatedAttachments.flatMap((att, idx) => [
+                {
+                  type: 'text' as const,
+                  text: `Attached file ${idx + 1} of ${validatedAttachments.length}: "${att.name}"`,
+                },
+                {
+                  type: att.blockType,
+                  mime_type: att.mimeType,
+                  data: att.dataBase64,
+                },
+              ]),
+              {
+                type: 'text' as const,
+                text: textPrompt,
+              },
+            ]
+          : textPrompt;
 
       const parsed = await runStructuredInteraction({
         systemInstruction,
@@ -479,7 +456,8 @@ async function startServer() {
 
       res.json({
         ...parsed,
-        sourceFileName: validatedAttachment?.name ?? null,
+        sourceFileName: validatedAttachments[0]?.name ?? null,
+        sourceFileNames: validatedAttachments.map((a) => a.name),
         model: MODEL_NAME,
       });
     } catch (err) {
@@ -514,10 +492,26 @@ async function startServer() {
     }
   });
 
-  // Handle oversized JSON payloads cleanly as JSON instead of HTML error pages
-  app.use((err: unknown, _req: express.Request, res: express.Response, next: express.NextFunction) => {
-    if (err && typeof err === 'object' && 'type' in err && (err as { type?: string }).type === 'entity.too.large') {
-      res.status(413).json({ error: 'Uploaded payload exceeds the 10 MB server limit.' });
+  // Unknown API routes always return JSON 404 instead of falling through to Vite or index.html
+  app.use('/api', (_req, res) => {
+    res.status(404).json({ error: 'API endpoint not found.' });
+  });
+
+  // Handle malformed JSON, oversized payloads, and unexpected API errors cleanly as JSON
+  app.use((err: unknown, req: express.Request, res: express.Response, next: express.NextFunction) => {
+    if (err && typeof err === 'object') {
+      const errType = 'type' in err ? (err as { type?: string }).type : undefined;
+      if (errType === 'entity.too.large') {
+        res.status(413).json({ error: 'Uploaded files exceed the 20 MB total server limit.' });
+        return;
+      }
+      if (errType === 'entity.parse.failed' || (err instanceof SyntaxError && 'status' in err && (err as { status?: number }).status === 400)) {
+        res.status(400).json({ error: 'Malformed JSON request body.' });
+        return;
+      }
+    }
+    if (req.path.startsWith('/api')) {
+      res.status(500).json({ error: 'Internal server error.' });
       return;
     }
     next(err);
@@ -537,7 +531,12 @@ async function startServer() {
   } else {
     const distDir = path.resolve(__dirname, 'dist');
     app.use(express.static(distDir));
-    app.get('*', (_req, res) => {
+    app.get('*', (req, res) => {
+      // Never serve index.html for missing static assets (.js, .css, .map, images, fonts)
+      if (/\.[a-z0-9]{1,8}$/i.test(req.path)) {
+        res.status(404).type('text/plain').send('Asset not found.');
+        return;
+      }
       const indexPath = path.join(distDir, 'index.html');
       if (fs.existsSync(indexPath)) {
         res.sendFile(indexPath);

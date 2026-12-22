@@ -1,4 +1,50 @@
-import { PropertyStatus, ScreeningStatus, VerificationStatus } from '../engine/types';
+import {
+  ClassFitResult,
+  isSupportedMaterialClass,
+  MATERIAL_CLASS_LABELS,
+  MaterialClass,
+  PropertyStatus,
+  ScreeningStatus,
+  VerificationStatus,
+} from '../engine/types';
+
+export function ClassFitBanner({
+  materialClass,
+  classFit,
+  context,
+  className = 'p-4 bg-amber-50 border border-amber-300 text-xs text-amber-950 space-y-1',
+}: {
+  materialClass: MaterialClass;
+  classFit: ClassFitResult;
+  context: 'extract' | 'screen' | 'simulate';
+  className?: string;
+}) {
+  const unsupported = !isSupportedMaterialClass(materialClass);
+  const title =
+    context === 'extract'
+      ? unsupported
+        ? 'Unsupported Material Class — Assessment & Assumed Defaults Blocked'
+        : `Material Class Physical Fit Rejected (${MATERIAL_CLASS_LABELS[materialClass]})`
+      : context === 'screen'
+        ? unsupported
+          ? 'Unsupported Material — No Failure Tests Activated'
+          : `Material Class Mismatch — ${MATERIAL_CLASS_LABELS[materialClass]} Rejected`
+        : unsupported
+          ? 'Unsupported Material — Simulations Disabled'
+          : `Material Class Mismatch (${MATERIAL_CLASS_LABELS[materialClass]}) — Simulations Disabled`;
+
+  return (
+    <div role="status" className={className}>
+      <div className={context === 'extract' ? 'font-semibold' : 'font-semibold text-sm text-amber-950'}>
+        {title}
+      </div>
+      <p className="leading-relaxed max-w-3xl">
+        {classFit.reason ??
+          'No calibrated failure physics or assumed property ranges exist for an unclassified/unsupported material. LimitState will not borrow composite or structural alloy assumptions.'}
+      </p>
+    </div>
+  );
+}
 
 export function ScreeningStatusLabel({ status }: { status: ScreeningStatus }) {
   switch (status) {
@@ -18,6 +64,12 @@ export function ScreeningStatusLabel({ status }: { status: ScreeningStatus }) {
       return (
         <span className="font-mono text-xs font-medium text-emerald-700 whitespace-nowrap">
           ✓ Nominal
+        </span>
+      );
+    case 'not_assessed':
+      return (
+        <span className="font-mono text-xs font-semibold text-amber-800 whitespace-nowrap">
+          ○ Not Assessed
         </span>
       );
     case 'inactive':

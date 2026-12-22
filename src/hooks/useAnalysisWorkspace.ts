@@ -1,27 +1,42 @@
-import { useCallback, useMemo, useReducer } from 'react';
+import { useCallback, useMemo, useReducer, useRef } from 'react';
 import { MATERIAL_PRESETS } from '../engine/benchmarks';
 import {
+  applyAssumedImpactConditions,
   applyAssumedRange,
   buildExplanationPayload,
   buildFreshServiceConditions,
   clearPropertyToMissing,
   normalizeExtractedProperties,
   RawExtractedProperty,
+  verifyValueInSentence,
 } from '../engine/extractor';
 import { runFailureScreening } from '../engine/failureModes';
-import { UploadedSourceFile } from '../engine/fileUpload';
+import {
+  combineUploadedTextFiles,
+  formatSourceFileList,
+  UploadedSourceFile,
+} from '../engine/fileUpload';
 import { runAllSimulations, runCoupledPairAnalysis } from '../engine/simulator';
+import { validateMaterialClassFit } from '../engine/testSelector';
 import {
   ApplicationUseCase,
+  ClassFitResult,
+  CoupledPairResult,
+  createConfirmedServiceProvenance,
   createEmptyPropertyMap,
+  createEmptyServiceProvenance,
   createNeutralServiceConditions,
   FailureModeId,
+  FailureSimulationResult,
   MaterialClass,
   MaterialPropertyKey,
   MaterialPropertyMap,
   ModeSuggestion,
+  PROPERTY_DEF_MAP,
   ReportNarrative,
   ServiceConditions,
+  ServiceFieldKey,
+  ServiceProvenanceMap,
 } from '../engine/types';
 
 export type ActiveTab = 'extract' | 'screen' | 'simulate' | 'report' | 'benchmarks';
@@ -34,9 +49,11 @@ export interface WorkspaceState {
   materialClass: MaterialClass;
   useCase: ApplicationUseCase;
   reportText: string;
-  uploadedFile: UploadedSourceFile | null;
+  reportTextFromAiExcerpt: boolean;
+  uploadedFiles: UploadedSourceFile[];
   properties: MaterialPropertyMap;
   service: ServiceConditions;
+  serviceProvenance: ServiceProvenanceMap;
   aiSuggestions: ModeSuggestion[];
   modeOverrides: Partial<Record<FailureModeId, boolean>>;
   selectedModeId: FailureModeId;
@@ -54,7 +71,9 @@ export type WorkspaceAction =
   | { type: 'SET_MATERIAL_CLASS'; materialClass: MaterialClass }
   | { type: 'SET_USE_CASE'; useCase: ApplicationUseCase }
   | { type: 'SET_REPORT_TEXT'; text: string }
-  | { type: 'SET_UPLOADED_FILE'; file: UploadedSourceFile | null; extractedText?: string }
+  | { type: 'ADD_UPLOADED_FILES'; files: UploadedSourceFile[] }
+  | { type: 'REMOVE_UPLOADED_FILE'; fileId: string }
+  | { type: 'CLEAR_WORKSPACE_INPUT' }
   | { type: 'SET_EXTRACT_ERROR'; error: string | null }
   | { type: 'SET_EXTRACTING'; extracting: boolean }
   | {
@@ -71,6 +90,8 @@ export type WorkspaceAction =
   | { type: 'RESET_PROPERTY'; key: MaterialPropertyKey }
   | { type: 'UPDATE_PROPERTY_NUMERIC'; key: MaterialPropertyKey; value: number; min: number | null; max: number | null }
   | { type: 'UPDATE_SERVICE'; patch: Partial<ServiceConditions> }
+  | { type: 'CONFIRM_SERVICE_FIELDS'; keys: ServiceFieldKey[] }
+  | { type: 'CLEAR_ASSUMED_SERVICE_FIELDS' }
   | { type: 'TOGGLE_MODE_OVERRIDE'; modeId: FailureModeId; included: boolean }
   | { type: 'RESET_OVERRIDES' }
   | { type: 'SELECT_MODE'; modeId: FailureModeId; targetTab?: ActiveTab }
@@ -94,9 +115,11 @@ export const INITIAL_STATE: WorkspaceState = {
   materialClass: INITIAL_PRESET.materialClass,
   useCase: INITIAL_PRESET.useCase,
   reportText: INITIAL_PRESET.reportText,
-  uploadedFile: null,
+  reportTextFromAiExcerpt: false,
+  uploadedFiles: [],
   properties: INITIAL_PRESET.properties,
   service: INITIAL_PRESET.serviceConditions,
+  serviceProvenance: createConfirmedServiceProvenance(INITIAL_PRESET.serviceConditions),
   aiSuggestions: INITIAL_PRESET.aiSuggestions,
   modeOverrides: {},
   selectedModeId: 'thermal_shock',
@@ -124,9 +147,11 @@ export function workspaceReducer(state: WorkspaceState, action: WorkspaceAction)
         materialClass: preset.materialClass,
         useCase: preset.useCase,
         reportText: preset.reportText,
-        uploadedFile: null,
+        reportTextFromAiExcerpt: false,
+        uploadedFiles: [],
         properties: preset.properties,
         service: preset.serviceConditions,
+        serviceProvenance: createConfirmedServiceProvenance(preset.serviceConditions),
         aiSuggestions: preset.aiSuggestions,
         modeOverrides: {},
         extractError: null,
@@ -141,45 +166,127 @@ export function workspaceReducer(state: WorkspaceState, action: WorkspaceAction)
     case 'SET_MATERIAL_CLASS':
       return { ...state, materialClass: action.materialClass, modeOverrides: {}, narrative: null };
 
-    case 'SET_USE_CASE':
+    case 'SET_USE_CASE': {
+      if (action.useCase === 'impact_protection') {
+        const { service, provenance } = applyAssumedImpactConditions(state.service, state.serviceProvenance);
+        return {
+          ...state,
+          useCase: action.useCase,
+          service,
+          serviceProvenance: provenance,
+          modeOverrides: {},
+          narrative: null,
+        };
+      }
       return { ...state, useCase: action.useCase, modeOverrides: {}, narrative: null };
+    }
 
     case 'SET_REPORT_TEXT':
       return {
         ...state,
         reportText: action.text,
+        reportTextFromAiExcerpt: false,
         extractError: null,
       };
 
-    case 'SET_UPLOADED_FILE': {
-      if (!action.file) {
+    case 'ADD_UPLOADED_FILES': {
+      if (action.files.length === 0) return state;
+
+      // Full clean-slate reset when uploading onto a preset or empty workspace so nothing carries over
+      // from a previous material (blank service fields, empty properties, unsupported class until extracted).
+      if (state.uploadedFiles.length === 0) {
+        const deduped: UploadedSourceFile[] = [];
+        for (const f of action.files) {
+          const existingIdx = deduped.findIndex((x) => x.name.toLowerCase() === f.name.toLowerCase());
+          if (existingIdx >= 0) deduped[existingIdx] = f;
+          else deduped.push(f);
+        }
         return {
           ...state,
-          uploadedFile: null,
+          activePresetId: null,
+          classification: 'speculative_report',
+          materialName: deriveMaterialNameFromFile(deduped[0].name),
+          materialClass: 'unsupported',
+          useCase: 'general_mechanical',
+          uploadedFiles: deduped,
+          reportText: combineUploadedTextFiles(deduped),
+          reportTextFromAiExcerpt: false,
+          properties: createEmptyPropertyMap(),
+          service: createNeutralServiceConditions(),
+          serviceProvenance: createEmptyServiceProvenance(),
+          aiSuggestions: [],
+          modeOverrides: {},
           extractError: null,
+          explainError: null,
+          narrative: null,
         };
       }
-      // Full clean-slate reset on any new file upload so no properties, class,
-      // suggestions, or service conditions (e.g. 1720 K / oxidizing atmosphere)
-      // carry over from the previous material.
+
+      // Appending additional files to an active multi-file upload batch
+      const nextFiles = [...state.uploadedFiles];
+      for (const f of action.files) {
+        const existingIdx = nextFiles.findIndex((x) => x.name.toLowerCase() === f.name.toLowerCase());
+        if (existingIdx >= 0) nextFiles[existingIdx] = f;
+        else nextFiles.push(f);
+      }
+
+      const prevHadTextFiles = state.uploadedFiles.some((f) => f.kind === 'text');
+      const incomingHasTextFiles = action.files.some((f) => f.kind === 'text');
+      let nextReportText = state.reportText;
+      let nextFromAiExcerpt = state.reportTextFromAiExcerpt;
+      if (incomingHasTextFiles) {
+        const combinedText = combineUploadedTextFiles(nextFiles);
+        const manualNotes = !prevHadTextFiles && !state.reportTextFromAiExcerpt ? state.reportText.trim() : '';
+        nextReportText = manualNotes ? `${combinedText}\n\n${manualNotes}` : combinedText;
+        nextFromAiExcerpt = false;
+      }
+
+      return {
+        ...state,
+        uploadedFiles: nextFiles,
+        reportText: nextReportText,
+        reportTextFromAiExcerpt: nextFromAiExcerpt,
+        extractError: null,
+        explainError: null,
+        narrative: null,
+      };
+    }
+
+    case 'REMOVE_UPLOADED_FILE': {
+      const removed = state.uploadedFiles.find((f) => f.id === action.fileId);
+      if (!removed) return state;
+      const nextFiles = state.uploadedFiles.filter((f) => f.id !== action.fileId);
+      const nextReportText =
+        removed.kind === 'text' ? combineUploadedTextFiles(nextFiles) : state.reportText;
+      return {
+        ...state,
+        uploadedFiles: nextFiles,
+        reportText: nextReportText,
+        reportTextFromAiExcerpt: removed.kind === 'text' ? false : state.reportTextFromAiExcerpt,
+        extractError: null,
+      };
+    }
+
+    case 'CLEAR_WORKSPACE_INPUT':
       return {
         ...state,
         activePresetId: null,
         classification: 'speculative_report',
-        materialName: deriveMaterialNameFromFile(action.file.name),
+        materialName: '',
         materialClass: 'unsupported',
         useCase: 'general_mechanical',
-        uploadedFile: action.file,
-        reportText: action.extractedText !== undefined ? action.extractedText : '',
+        uploadedFiles: [],
+        reportText: '',
+        reportTextFromAiExcerpt: false,
         properties: createEmptyPropertyMap(),
         service: createNeutralServiceConditions(),
+        serviceProvenance: createEmptyServiceProvenance(),
         aiSuggestions: [],
         modeOverrides: {},
         extractError: null,
         explainError: null,
         narrative: null,
       };
-    }
 
     case 'SET_EXTRACT_ERROR':
       return { ...state, extractError: action.error };
@@ -188,23 +295,31 @@ export function workspaceReducer(state: WorkspaceState, action: WorkspaceAction)
       return { ...state, extracting: action.extracting };
 
     case 'APPLY_EXTRACTION_RESULT': {
-      const resolvedClass: MaterialClass = action.materialClass ?? 'unsupported';
+      const candidateClass: MaterialClass = action.materialClass ?? 'unsupported';
       const resolvedUseCase: ApplicationUseCase = action.useCase ?? 'general_mechanical';
+      const resolvedName = action.materialName?.trim() || state.materialName || 'Extracted Material';
+      const usedAiExcerpt = state.reportText.trim().length === 0 && Boolean(action.documentExcerpt);
+      const nextReportText = usedAiExcerpt ? (action.documentExcerpt ?? '') : state.reportText;
+
+      // Enforce physical class fit check (catches aerogels/porous ceramics mistakenly tagged ceramic_composite)
+      const fit = validateMaterialClassFit(candidateClass, resolvedName, nextReportText, action.properties);
+      const resolvedClass: MaterialClass = fit.valid ? candidateClass : 'unsupported';
+
+      const freshSvc = buildFreshServiceConditions(resolvedUseCase, action.suggestedServiceConditions);
+
       return {
         ...state,
         activePresetId: null,
         classification: 'speculative_report',
-        materialName: action.materialName?.trim() || state.materialName || 'Extracted Material',
+        materialName: resolvedName,
         materialClass: resolvedClass,
         useCase: resolvedUseCase,
         properties: action.properties,
         aiSuggestions: action.suggestedModes ?? [],
-        // Always start from clean neutral service defaults for the newly extracted material
-        service: buildFreshServiceConditions(resolvedUseCase, action.suggestedServiceConditions),
-        reportText:
-          state.reportText.trim().length === 0 && action.documentExcerpt
-            ? action.documentExcerpt
-            : state.reportText,
+        service: freshSvc.service,
+        serviceProvenance: freshSvc.provenance,
+        reportText: nextReportText,
+        reportTextFromAiExcerpt: usedAiExcerpt ? true : state.reportTextFromAiExcerpt,
         modeOverrides: {},
         narrative: null,
         explainError: null,
@@ -213,9 +328,16 @@ export function workspaceReducer(state: WorkspaceState, action: WorkspaceAction)
     }
 
     case 'APPLY_ASSUMED': {
+      const classFit = validateMaterialClassFit(
+        state.materialClass,
+        state.materialName,
+        state.reportText,
+        state.properties,
+      );
+      if (!classFit.valid) return state;
       let nextProps = state.properties;
       for (const k of action.keys) {
-        nextProps = applyAssumedRange(nextProps, k, state.materialClass);
+        nextProps = applyAssumedRange(nextProps, k, state.materialClass, classFit);
       }
       return { ...state, properties: nextProps, narrative: null };
     }
@@ -229,6 +351,31 @@ export function workspaceReducer(state: WorkspaceState, action: WorkspaceAction)
 
     case 'UPDATE_PROPERTY_NUMERIC': {
       const current = state.properties[action.key];
+      let nextMin = action.min;
+      let nextMax = action.max;
+      if (nextMin !== null && nextMax !== null && nextMin > nextMax) {
+        [nextMin, nextMax] = [nextMax, nextMin];
+      }
+      if (nextMin !== null && action.value < nextMin) nextMin = action.value;
+      if (nextMax !== null && action.value > nextMax) nextMax = action.value;
+
+      const valueChanged = current.value !== action.value;
+      const def = PROPERTY_DEF_MAP[action.key];
+      let nextSourceVerified = current.sourceVerified;
+      let nextVerificationStatus = current.verificationStatus;
+      let nextVerificationNote = current.verificationNote;
+
+      if (current.status === 'extracted' && valueChanged) {
+        const stillMatchesQuote =
+          current.sourceVerified &&
+          verifyValueInSentence(action.key, action.value, def.canonicalUnit, current.sourceSentence);
+        if (!stillMatchesQuote) {
+          nextSourceVerified = false;
+          nextVerificationStatus = 'unverified';
+          nextVerificationNote = 'Value manually edited from extracted source quote.';
+        }
+      }
+
       return {
         ...state,
         properties: {
@@ -237,8 +384,11 @@ export function workspaceReducer(state: WorkspaceState, action: WorkspaceAction)
             ...current,
             status: current.status === 'missing' ? 'assumed' : current.status,
             value: action.value,
-            min: action.min,
-            max: action.max,
+            min: nextMin,
+            max: nextMax,
+            sourceVerified: nextSourceVerified,
+            verificationStatus: nextVerificationStatus,
+            verificationNote: nextVerificationNote,
             rangeWarning: null,
             assumptionNote:
               current.status === 'missing'
@@ -250,8 +400,42 @@ export function workspaceReducer(state: WorkspaceState, action: WorkspaceAction)
       };
     }
 
-    case 'UPDATE_SERVICE':
-      return { ...state, service: { ...state.service, ...action.patch }, narrative: null };
+    case 'UPDATE_SERVICE': {
+      const nextService: ServiceConditions = { ...state.service, ...action.patch };
+      const nextProv: ServiceProvenanceMap = { ...state.serviceProvenance };
+      for (const key of Object.keys(action.patch) as ServiceFieldKey[]) {
+        const val = nextService[key];
+        nextProv[key] = val === null || val === undefined ? 'missing' : 'confirmed';
+      }
+      return {
+        ...state,
+        service: nextService,
+        serviceProvenance: nextProv,
+        narrative: null,
+      };
+    }
+
+    case 'CONFIRM_SERVICE_FIELDS': {
+      const nextProv: ServiceProvenanceMap = { ...state.serviceProvenance };
+      for (const key of action.keys) {
+        if (state.service[key] !== null && state.service[key] !== undefined) {
+          nextProv[key] = 'confirmed';
+        }
+      }
+      return { ...state, serviceProvenance: nextProv, narrative: null };
+    }
+
+    case 'CLEAR_ASSUMED_SERVICE_FIELDS': {
+      const nextService: ServiceConditions = { ...state.service };
+      const nextProv: ServiceProvenanceMap = { ...state.serviceProvenance };
+      for (const key of Object.keys(nextProv) as ServiceFieldKey[]) {
+        if (nextProv[key] === 'assumed') {
+          (nextService as unknown as Record<string, number | boolean | null>)[key] = null;
+          nextProv[key] = 'missing';
+        }
+      }
+      return { ...state, service: nextService, serviceProvenance: nextProv, narrative: null };
+    }
 
     case 'TOGGLE_MODE_OVERRIDE':
       return {
@@ -281,10 +465,60 @@ export function workspaceReducer(state: WorkspaceState, action: WorkspaceAction)
   }
 }
 
+const EMPTY_SIMULATIONS = {} as Record<FailureModeId, FailureSimulationResult>;
+const EMPTY_COUPLED_PAIRS: CoupledPairResult[] = [];
+
+async function parseJsonResponse(res: Response, fallbackLabel: string): Promise<Record<string, unknown>> {
+  const raw = await res.text();
+  let data: Record<string, unknown> | null = null;
+  if (raw.trim().length > 0) {
+    try {
+      const parsed = JSON.parse(raw);
+      if (parsed && typeof parsed === 'object') {
+        data = parsed as Record<string, unknown>;
+      }
+    } catch {
+      data = null;
+    }
+  }
+  if (!res.ok) {
+    const serverMsg = typeof data?.error === 'string' ? data.error : null;
+    throw new Error(serverMsg || `${fallbackLabel} (HTTP ${res.status}).`);
+  }
+  if (!data) {
+    throw new Error(`${fallbackLabel}: server returned an unexpected non-JSON response.`);
+  }
+  return data;
+}
+
 export function useAnalysisWorkspace() {
   const [state, dispatch] = useReducer(workspaceReducer, INITIAL_STATE);
 
-  // Deterministic physics pipeline (synchronized automatically with current material & service inputs)
+  // Material-class physical fit validation with structural referential stability
+  // so typing in reportText / materialName never invalidates downstream physics memos.
+  const prevClassFitRef = useRef<ClassFitResult | null>(null);
+  const classFit = useMemo(() => {
+    const next = validateMaterialClassFit(
+      state.materialClass,
+      state.materialName,
+      state.reportText,
+      state.properties,
+    );
+    const prev = prevClassFitRef.current;
+    if (
+      prev &&
+      prev.valid === next.valid &&
+      prev.reason === next.reason &&
+      prev.detectedUnsupportedTerm === next.detectedUnsupportedTerm &&
+      prev.mismatchField === next.mismatchField
+    ) {
+      return prev;
+    }
+    prevClassFitRef.current = next;
+    return next;
+  }, [state.materialClass, state.materialName, state.reportText, state.properties]);
+
+  // Deterministic screening (fast, runs across all stages)
   const screening = useMemo(
     () =>
       runFailureScreening(state.properties, state.service, {
@@ -292,18 +526,39 @@ export function useAnalysisWorkspace() {
         useCase: state.useCase,
         aiSuggestions: state.aiSuggestions,
         userOverrides: state.modeOverrides,
+        serviceProvenance: state.serviceProvenance,
+        classFit,
       }),
-    [state.properties, state.service, state.materialClass, state.useCase, state.aiSuggestions, state.modeOverrides],
+    [
+      state.properties,
+      state.service,
+      state.materialClass,
+      state.useCase,
+      state.aiSuggestions,
+      state.modeOverrides,
+      state.serviceProvenance,
+      classFit,
+    ],
   );
 
+  // Lazy Monte Carlo & coupled envelopes: only compute when Stage 3 (Simulate) or Stage 4 (Report) is active,
+  // avoiding 15,000 unnecessary trials per edit while working in Stage 1, Stage 2, or Benchmarks.
+  const needsSimulation = state.activeTab === 'simulate' || state.activeTab === 'report';
+
   const simulations = useMemo(
-    () => runAllSimulations(state.properties, state.service, screening, 1000),
-    [state.properties, state.service, screening],
+    () =>
+      needsSimulation
+        ? runAllSimulations(state.properties, state.service, screening, 1000, state.serviceProvenance)
+        : EMPTY_SIMULATIONS,
+    [needsSimulation, state.properties, state.service, screening, state.serviceProvenance],
   );
 
   const coupledPairs = useMemo(
-    () => runCoupledPairAnalysis(state.properties, state.service, screening),
-    [state.properties, state.service, screening],
+    () =>
+      needsSimulation
+        ? runCoupledPairAnalysis(state.properties, state.service, screening, state.serviceProvenance)
+        : EMPTY_COUPLED_PAIRS,
+    [needsSimulation, state.properties, state.service, screening, state.serviceProvenance],
   );
 
   // Keep selectedModeId always resolved to a valid active mode without extra state churn
@@ -317,20 +572,21 @@ export function useAnalysisWorkspace() {
 
   const handleExtractWithAI = useCallback(async () => {
     const trimmed = state.reportText.trim();
-    const binaryAttachment =
-      state.uploadedFile && state.uploadedFile.kind !== 'text' && state.uploadedFile.dataBase64
-        ? {
-            name: state.uploadedFile.name,
-            mimeType: state.uploadedFile.mimeType,
-            dataBase64: state.uploadedFile.dataBase64,
-          }
-        : null;
+    const binaryAttachments = state.uploadedFiles
+      .filter((f) => f.kind !== 'text' && Boolean(f.dataBase64))
+      .map((f) => ({
+        name: f.name,
+        mimeType: f.mimeType,
+        dataBase64: f.dataBase64!,
+      }));
+    const binaryFileNames = binaryAttachments.map((a) => a.name);
+    const textFileNames = state.uploadedFiles.filter((f) => f.kind === 'text').map((f) => f.name);
 
-    if (!binaryAttachment && trimmed.length < 25) {
+    if (binaryAttachments.length === 0 && trimmed.length < 25) {
       dispatch({
         type: 'SET_EXTRACT_ERROR',
         error:
-          'Upload a datasheet file (PDF, image, or text) or paste at least 25 characters of report text before running AI extraction.',
+          'Upload one or more datasheet files (PDF, image, or text) or paste at least 25 characters of report text before running AI extraction.',
       });
       return;
     }
@@ -344,22 +600,24 @@ export function useAnalysisWorkspace() {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           reportText: trimmed,
-          attachment: binaryAttachment,
+          attachments: binaryAttachments,
         }),
       });
-      const data = await res.json();
-      if (!res.ok) {
-        throw new Error(data?.error || `Extraction failed (HTTP ${res.status}).`);
-      }
+      const data = await parseJsonResponse(res, 'Extraction failed');
 
-      // Only pass actual user-supplied text (never the AI's own documentExcerpt) so binary PDF/image
-      // extractions cannot self-verify hallucinated sentences.
+      // Only pass actual user-supplied text (never an AI-generated documentExcerpt) so binary PDF/image
+      // extractions cannot self-verify hallucinated sentences, while text files in a mixed batch still verify.
+      const verifiableText = state.reportTextFromAiExcerpt ? '' : trimmed;
       const normalized = normalizeExtractedProperties(
         (data.extractedProperties ?? []) as RawExtractedProperty[],
-        binaryAttachment ? '' : trimmed,
+        verifiableText,
         {
-          sourceFileName: state.uploadedFile?.name ?? data.sourceFileName ?? null,
-          isBinaryAttachment: Boolean(binaryAttachment),
+          sourceFileName:
+            formatSourceFileList(state.uploadedFiles) ??
+            (typeof data.sourceFileName === 'string' ? data.sourceFileName : null),
+          isBinaryAttachment: binaryAttachments.length > 0 && verifiableText.length === 0,
+          binaryFileNames,
+          textFileNames,
         },
       );
 
@@ -383,7 +641,7 @@ export function useAnalysisWorkspace() {
     } finally {
       dispatch({ type: 'SET_EXTRACTING', extracting: false });
     }
-  }, [state.reportText, state.uploadedFile]);
+  }, [state.reportText, state.reportTextFromAiExcerpt, state.uploadedFiles]);
 
   const handleGenerateExplanation = useCallback(async () => {
     dispatch({ type: 'SET_EXPLAINING', explaining: true });
@@ -396,6 +654,10 @@ export function useAnalysisWorkspace() {
         materialClass: state.materialClass,
         useCase: state.useCase,
         service: state.service,
+        serviceProvenance: state.serviceProvenance,
+        classFit,
+        sourceFileName: formatSourceFileList(state.uploadedFiles),
+        hasReportText: state.reportText.trim().length > 0,
         properties: state.properties,
         screening,
         simulations,
@@ -407,11 +669,8 @@ export function useAnalysisWorkspace() {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload),
       });
-      const data = await res.json();
-      if (!res.ok) {
-        throw new Error(data?.error || `Explanation request failed (HTTP ${res.status}).`);
-      }
-      dispatch({ type: 'SET_NARRATIVE', narrative: data as ReportNarrative });
+      const data = await parseJsonResponse(res, 'Explanation request failed');
+      dispatch({ type: 'SET_NARRATIVE', narrative: data as unknown as ReportNarrative });
     } catch (err) {
       dispatch({
         type: 'SET_EXPLAIN_ERROR',
@@ -426,6 +685,10 @@ export function useAnalysisWorkspace() {
     state.materialClass,
     state.useCase,
     state.service,
+    state.serviceProvenance,
+    state.uploadedFiles,
+    state.reportText,
+    classFit,
     state.properties,
     screening,
     simulations,
@@ -435,6 +698,7 @@ export function useAnalysisWorkspace() {
   return {
     state,
     dispatch,
+    classFit,
     screening,
     simulations,
     coupledPairs,

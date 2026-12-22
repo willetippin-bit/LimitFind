@@ -1,6 +1,7 @@
 export type UploadedFileKind = 'document' | 'image' | 'text';
 
 export interface UploadedSourceFile {
+  id: string;
   name: string;
   mimeType: string;
   sizeBytes: number;
@@ -9,10 +10,14 @@ export interface UploadedSourceFile {
   dataBase64?: string;
   /** Data URL preview for uploaded images only (never arbitrary HTML/SVG). */
   previewDataUrl?: string;
+  /** Extracted UTF-8 text content for text/CSV/JSON/Markdown uploads. */
+  textContent?: string;
 }
 
-export const MAX_UPLOAD_BYTES = 10 * 1024 * 1024; // 10 MB for PDF / image
-export const MAX_TEXT_FILE_BYTES = 512 * 1024; // 512 KB for text files
+export const MAX_UPLOAD_FILES = 6;
+export const MAX_UPLOAD_BYTES = 10 * 1024 * 1024; // 10 MB per PDF / image
+export const MAX_TOTAL_UPLOAD_BYTES = 20 * 1024 * 1024; // 20 MB combined across all binary files
+export const MAX_TEXT_FILE_BYTES = 512 * 1024; // 512 KB per text file
 export const MAX_REPORT_TEXT_CHARS = 120_000;
 
 export const ACCEPTED_FILE_EXTENSIONS = [
@@ -36,6 +41,8 @@ const BINARY_MIME_TO_KIND: Record<string, 'document' | 'image'> = {
   'image/jpeg': 'image',
   'image/webp': 'image',
 };
+
+export const ALLOWED_BINARY_MIME_TYPES: ReadonlySet<string> = new Set(Object.keys(BINARY_MIME_TO_KIND));
 
 const EXT_TO_CANONICAL_MIME: Record<string, { mimeType: string; kind: UploadedFileKind }> = {
   '.pdf': { mimeType: 'application/pdf', kind: 'document' },
@@ -109,7 +116,7 @@ export function validateUploadCandidate(file: {
   if (!extMatch) {
     return {
       ok: false,
-      error: `Unsupported file type "${ext || normalizedMime || 'unknown'}". Upload a PDF, PNG/JPG/WebP scan, or TXT/MD/CSV/JSON report.`,
+      error: `Unsupported file type "${ext || normalizedMime || 'unknown'}". Upload PDF, PNG/JPG/WebP scans, or TXT/MD/CSV/JSON reports.`,
     };
   }
 
@@ -149,9 +156,76 @@ export function validateUploadCandidate(file: {
   };
 }
 
+/**
+ * Validates a batch of incoming upload candidates against existing attached files,
+ * enforcing file count and combined binary payload caps (while allowing same-name replacement).
+ */
+export function validateUploadBatch(
+  incoming: { name: string; type: string; size: number }[],
+  existing: Pick<UploadedSourceFile, 'name' | 'kind' | 'sizeBytes'>[] = [],
+): { ok: true } | { ok: false; error: string } {
+  if (incoming.length === 0) {
+    return { ok: false, error: 'No files selected.' };
+  }
+
+  const byName = new Map<string, { kind: UploadedFileKind; sizeBytes: number }>();
+  for (const ex of existing) {
+    byName.set(ex.name.toLowerCase(), { kind: ex.kind, sizeBytes: ex.sizeBytes });
+  }
+
+  for (const cand of incoming) {
+    const check = validateUploadCandidate(cand);
+    if (!check.ok) return check;
+    byName.set(check.name.toLowerCase(), { kind: check.kind, sizeBytes: cand.size });
+  }
+
+  if (byName.size > MAX_UPLOAD_FILES) {
+    return {
+      ok: false,
+      error: `Up to ${MAX_UPLOAD_FILES} files can be attached at once (${byName.size} requested). Remove a file before adding more.`,
+    };
+  }
+
+  let totalBinaryBytes = 0;
+  for (const entry of byName.values()) {
+    if (entry.kind !== 'text') totalBinaryBytes += entry.sizeBytes;
+  }
+  if (totalBinaryBytes > MAX_TOTAL_UPLOAD_BYTES) {
+    return {
+      ok: false,
+      error: `Combined PDF/image size (${formatFileSize(totalBinaryBytes)}) exceeds the ${formatFileSize(MAX_TOTAL_UPLOAD_BYTES)} total upload limit.`,
+    };
+  }
+
+  return { ok: true };
+}
+
 export function stripDataUrlPrefix(dataUrl: string): string {
   const commaIdx = dataUrl.indexOf(',');
   return commaIdx >= 0 ? dataUrl.slice(commaIdx + 1).trim() : dataUrl.trim();
+}
+
+export function combineUploadedTextFiles(files: UploadedSourceFile[]): string {
+  const textFiles = files.filter((f) => f.kind === 'text' && f.textContent && f.textContent.trim().length > 0);
+  if (textFiles.length === 0) return '';
+  if (textFiles.length === 1) {
+    return textFiles[0].textContent!.slice(0, MAX_REPORT_TEXT_CHARS);
+  }
+  return textFiles
+    .map((f) => `=== Source File: ${f.name} ===\n${f.textContent!.trim()}`)
+    .join('\n\n')
+    .slice(0, MAX_REPORT_TEXT_CHARS);
+}
+
+export function formatSourceFileList(files: Pick<UploadedSourceFile, 'name'>[]): string | null {
+  if (files.length === 0) return null;
+  if (files.length === 1) return files[0].name;
+  if (files.length <= 3) return files.map((f) => f.name).join(', ');
+  return `${files[0].name}, ${files[1].name} (+${files.length - 2} more)`;
+}
+
+function makeFileId(name: string): string {
+  return `${name.toLowerCase()}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`;
 }
 
 /**
@@ -177,10 +251,12 @@ export async function readUploadedFile(file: File): Promise<{
     }
     return {
       uploadedFile: {
+        id: makeFileId(validation.name),
         name: validation.name,
         mimeType: validation.mimeType,
         sizeBytes: file.size,
         kind: 'text',
+        textContent: cleaned,
       },
       extractedText: cleaned,
     };
@@ -202,6 +278,7 @@ export async function readUploadedFile(file: File): Promise<{
   const dataBase64 = stripDataUrlPrefix(dataUrl);
   return {
     uploadedFile: {
+      id: makeFileId(validation.name),
       name: validation.name,
       mimeType: validation.mimeType,
       sizeBytes: file.size,
@@ -210,4 +287,24 @@ export async function readUploadedFile(file: File): Promise<{
       previewDataUrl: validation.kind === 'image' ? dataUrl : undefined,
     },
   };
+}
+
+/**
+ * Validates and reads multiple browser File objects against existing attachments.
+ */
+export async function readUploadedFiles(
+  files: File[],
+  existing: UploadedSourceFile[] = [],
+): Promise<UploadedSourceFile[]> {
+  const batchCheck = validateUploadBatch(files, existing);
+  if (!batchCheck.ok) {
+    throw new Error(batchCheck.error);
+  }
+
+  const readResults: UploadedSourceFile[] = [];
+  for (const f of files) {
+    const { uploadedFile } = await readUploadedFile(f);
+    readResults.push(uploadedFile);
+  }
+  return readResults;
 }

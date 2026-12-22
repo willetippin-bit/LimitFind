@@ -1,9 +1,12 @@
 import {
+  ALL_FAILURE_MODE_IDS,
   ApplicationUseCase,
+  ClassFitResult,
   FailureModeId,
   isSupportedMaterialClass,
   MATERIAL_CLASS_LABELS,
   MaterialClass,
+  MaterialPropertyMap,
   ModeSuggestion,
   SupportedMaterialClass,
   TestSelectionDecision,
@@ -11,23 +14,104 @@ import {
   USE_CASE_LABELS,
 } from './types';
 
-const ALL_MODES: FailureModeId[] = [
-  'overheating',
-  'thermal_shock',
-  'thermal_expansion_mismatch',
-  'yield_fracture',
-  'buckling',
-  'interlaminar_delamination',
-  'fatigue',
-  'creep',
-  'corrosion',
-  'oxidation_ablation',
-  'radiation_damage',
-  'dielectric_breakdown',
-  'impact_energy',
-  'impact_thermal_window',
-  'impact_repeat_hits',
-];
+export const VALID_CLASS_FIT: Readonly<ClassFitResult> = Object.freeze({
+  valid: true,
+  reason: null,
+  detectedUnsupportedTerm: null,
+});
+
+/**
+ * Physical density and stiffness envelopes for every supported material class.
+ * Used to catch misclassifications such as an ultra-light silica aerogel (~120 kg/m³)
+ * being assigned to dense Ceramic-Matrix Composite (expected 1,800–14,000 kg/m³).
+ */
+export const CLASS_PHYSICAL_ENVELOPES: Record<
+  SupportedMaterialClass,
+  { densityRangeKgM3: [number, number]; modulusRangeGPa: [number, number] }
+> = {
+  austenitic_steel: { densityRangeKgM3: [7200, 8600], modulusRangeGPa: [140, 240] },
+  refractory_metal: { densityRangeKgM3: [7800, 22500], modulusRangeGPa: [180, 500] },
+  titanium_alloy: { densityRangeKgM3: [4000, 5100], modulusRangeGPa: [85, 145] },
+  ceramic_composite: { densityRangeKgM3: [1800, 14000], modulusRangeGPa: [50, 700] },
+  metallic_glass: { densityRangeKgM3: [4000, 12000], modulusRangeGPa: [50, 180] },
+  polymer_composite: { densityRangeKgM3: [1000, 2400], modulusRangeGPa: [10, 260] },
+  dielectric_ceramic: { densityRangeKgM3: [2000, 7500], modulusRangeGPa: [60, 700] },
+  elastomer: { densityRangeKgM3: [750, 2300], modulusRangeGPa: [0.0001, 2.0] },
+  polymer_foam: { densityRangeKgM3: [15, 750], modulusRangeGPa: [0.00005, 1.5] },
+  general_structural: { densityRangeKgM3: [1500, 12500], modulusRangeGPa: [30, 500] },
+};
+
+const UNSUPPORTED_MATERIAL_REGEX =
+  /\b(aerogel|xerogel|cryogel|silica\s+wool|ceramic\s+fiber\s+blanket|porous\s+ceramic|open[- ]cell\s+ceramic|ceramic\s+foam|hydrogel|phase[- ]change\s+material)\b/i;
+
+/**
+ * Validates that the chosen materialClass physically fits the material identity and extracted density/stiffness.
+ * Rejects porous/exotic materials (e.g. aerogels) or severe density/modulus mismatches so dense composite/metal
+ * assumptions are never borrowed for an incompatible material.
+ */
+export function validateMaterialClassFit(
+  materialClass: MaterialClass,
+  materialName: string,
+  reportText: string,
+  properties: MaterialPropertyMap,
+): ClassFitResult {
+  if (!isSupportedMaterialClass(materialClass)) {
+    return {
+      valid: false,
+      reason:
+        'Material is classified as Unsupported / Unclassified. LimitState will not borrow composite or structural alloy assumptions.',
+      detectedUnsupportedTerm: null,
+      mismatchField: 'material_type',
+    };
+  }
+
+  // 1. Keyword check for explicitly unsupported porous / exotic material classes (aerogel, xerogel, etc.)
+  const headerText = `${materialName}\n${reportText.slice(0, 1500)}`;
+  const kwMatch = UNSUPPORTED_MATERIAL_REGEX.exec(headerText) ?? UNSUPPORTED_MATERIAL_REGEX.exec(reportText);
+  if (kwMatch) {
+    const term = kwMatch[1];
+    return {
+      valid: false,
+      reason: `Material describes "${term}", which has no calibrated porous-ceramic/aerogel model in LimitState. Modeling it as ${MATERIAL_CLASS_LABELS[materialClass]} would assign unrealistic dense-solid properties and is blocked.`,
+      detectedUnsupportedTerm: term,
+      mismatchField: 'material_type',
+    };
+  }
+
+  const env = CLASS_PHYSICAL_ENVELOPES[materialClass];
+
+  // 2. Extracted density physical fit check
+  const densityRec = properties.density;
+  if (densityRec.status === 'extracted' && densityRec.value !== null && Number.isFinite(densityRec.value)) {
+    const rho = densityRec.value;
+    const [dMin, dMax] = env.densityRangeKgM3;
+    if (rho < dMin || rho > dMax) {
+      return {
+        valid: false,
+        reason: `Extracted density (${rho.toLocaleString()} kg/m³) does not fit ${MATERIAL_CLASS_LABELS[materialClass]} (expected ${dMin.toLocaleString()}–${dMax.toLocaleString()} kg/m³). Marked unsupported so dense class assumptions are not borrowed.`,
+        detectedUnsupportedTerm: null,
+        mismatchField: 'density',
+      };
+    }
+  }
+
+  // 3. Extracted Young's/flexural modulus physical fit check (with generous 0.25×–2.5× boundary margin)
+  const modRec = properties.youngs_modulus;
+  if (modRec.status === 'extracted' && modRec.value !== null && Number.isFinite(modRec.value)) {
+    const E = modRec.value;
+    const [eMin, eMax] = env.modulusRangeGPa;
+    if (E < eMin * 0.25 || E > eMax * 2.5) {
+      return {
+        valid: false,
+        reason: `Extracted modulus (${E} GPa) does not fit ${MATERIAL_CLASS_LABELS[materialClass]} (expected ${eMin}–${eMax} GPa). Marked unsupported so mismatched stiffness/strength assumptions are not borrowed.`,
+        detectedUnsupportedTerm: null,
+        mismatchField: 'youngs_modulus',
+      };
+    }
+  }
+
+  return VALID_CLASS_FIT;
+}
 
 const RIGID_IMPACT_INCOMPATIBLE: Partial<Record<FailureModeId, string>> = {
   impact_energy: 'Rigid structural metal/ceramic does not absorb impact via cellular foam/elastomer densification.',
@@ -35,11 +119,6 @@ const RIGID_IMPACT_INCOMPATIBLE: Partial<Record<FailureModeId, string>> = {
   impact_repeat_hits: 'Multi-hit cellular compression-set impact degradation applies to elastomers and foams.',
 };
 
-/**
- * Physical material compatibility rules: certain tests are physically meaningless
- * for certain material classes (e.g., dielectric breakdown on conductive metals,
- * cellular foam impact densification on rigid steel/tungsten, or high-T parabolic oxidation on foams).
- */
 const MATERIAL_INCOMPATIBLE: Record<SupportedMaterialClass, Partial<Record<FailureModeId, string>>> = {
   austenitic_steel: {
     dielectric_breakdown: 'Austenitic steel is electrically conductive; dielectric breakdown does not apply.',
@@ -90,13 +169,10 @@ const MATERIAL_INCOMPATIBLE: Record<SupportedMaterialClass, Partial<Record<Failu
     interlaminar_delamination: 'Cellular foam has no layered composite fiber plies to delaminate.',
     dielectric_breakdown: 'Open/closed-cell air-filled cushioning foams are not rated as high-voltage solid dielectrics.',
     thermal_shock: 'Compliant low-modulus cellular foams do not fail by rigid-body Kingery elastic thermal quench cracking.',
-    buckling: 'Cellular foam wall collapse is captured by Gibson-Ashby plateau crush & impact energy absorption rather than thin-plate buckling.',
+    buckling: 'Cellular foam wall collapse is captured by EN 1621 / Gibson-Ashby plateau impact transmission rather than thin-plate buckling.',
   },
 };
 
-/**
- * Primary and secondary test selection matrix driven by Intended Application / Use Case.
- */
 const USE_CASE_MATRIX: Record<
   ApplicationUseCase,
   { primary: FailureModeId[]; secondary: FailureModeId[]; summary: string }
@@ -189,7 +265,7 @@ const USE_CASE_MATRIX: Record<
       'overheating',
     ],
     secondary: ['yield_fracture', 'fatigue', 'corrosion'],
-    summary: 'Single-strike energy absorption & bottom-out, cold glassy stiffening / hot thermal softening window, and multi-impact compression-set degradation.',
+    summary: 'EN 1621 peak transmitted force (kN) under ambient single-strike, hot/cold temperature extremes, and repeated same-site impacts.',
   },
   general_mechanical: {
     primary: [
@@ -202,31 +278,28 @@ const USE_CASE_MATRIX: Record<
       'impact_repeat_hits',
     ],
     secondary: ['buckling', 'creep', 'corrosion', 'thermal_expansion_mismatch'],
-    summary: 'Core mechanical, thermal, cyclic, or (for elastomers/foams) impact protection limits with optional environmental checks.',
+    summary: 'Core mechanical, thermal, cyclic, or (for elastomers/foams) EN 1621 impact transmission limits with optional environmental checks.',
   },
 };
 
-/**
- * Deterministic Material × Use Test Selection Engine.
- * Selects the appropriate subset of tests from the 15-mode closed library based on
- * physical material compatibility, intended use case, AI report recommendations, and user overrides.
- * For an 'unsupported' material class, all tests are cleanly excluded without borrowing composite/metal defaults.
- */
 export function selectTestsForMaterialAndUse(
   materialClass: MaterialClass,
   useCase: ApplicationUseCase,
   aiSuggestions: ModeSuggestion[] = [],
   userOverrides: Partial<Record<FailureModeId, boolean>> = {},
+  classFit?: ClassFitResult,
 ): TestSelectionDecision[] {
-  if (!isSupportedMaterialClass(materialClass)) {
-    return ALL_MODES.map((modeId) => ({
+  if (!isSupportedMaterialClass(materialClass) || (classFit && !classFit.valid)) {
+    const blockReason =
+      classFit?.reason ??
+      'Unsupported material class — no calibrated constitutive model or assumed property ranges exist. Select a supported material family if applicable.';
+    return ALL_FAILURE_MODE_IDS.map((modeId) => ({
       modeId,
       tier: 'excluded',
       included: false,
       materialCompatible: false,
       useRelevant: false,
-      reason:
-        'Unsupported material class — no calibrated constitutive model or assumed property ranges exist. Select a supported material family if applicable.',
+      reason: blockReason,
     }));
   }
 
@@ -234,7 +307,7 @@ export function selectTestsForMaterialAndUse(
   const useSpec = USE_CASE_MATRIX[useCase];
   const aiMap = new Map(aiSuggestions.map((s) => [s.modeId, s]));
 
-  return ALL_MODES.map((modeId) => {
+  return ALL_FAILURE_MODE_IDS.map((modeId) => {
     const incompatReason = incompatibleMap[modeId];
     const materialCompatible = !incompatReason;
     const isPrimaryUse = useSpec.primary.includes(modeId);
@@ -266,7 +339,6 @@ export function selectTestsForMaterialAndUse(
 
     const defaultIncluded = tier === 'selected';
     const override = userOverrides[modeId];
-    // Never force-enable a physically incompatible test unless material class changes
     const included = materialCompatible ? (override !== undefined ? override : defaultIncluded) : false;
 
     return {
