@@ -1,0 +1,6 @@
+{
+  "name": "LimitState",
+  "description": "Deterministic engineering workbench for extracting material properties from reports, screening failure modes, running Monte Carlo test-to-failure simulations with coupled stressors, and compiling verifiable technical reports.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
